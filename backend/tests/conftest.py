@@ -30,6 +30,9 @@ def client():
     """A fresh, empty database for every test."""
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
+    # The auth rate limiter counts per IP in memory, and every test
+    # shares one IP, so forget previous attempts between tests.
+    main.reset_auth_rate_limits()
     with TestClient(main.app) as test_client:
         yield test_client
 

@@ -89,8 +89,8 @@ python -m pytest tests/ -v
 ```
 
 Tests run the real app (FastAPI `TestClient`) against a throwaway SQLite
-database and cover the tracking lifecycle, permissions, and invalid
-transitions. No production data or secrets are touched.
+database and cover the tracking lifecycle, permissions, invalid
+transitions, pagination, rate limiting, and response headers. No production data or secrets are touched.
 
 ## Deployment (Render + Neon)
 
@@ -163,3 +163,43 @@ Auth: `POST /auth/register`, `POST /auth/login`, `GET /me`
 | Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `GET /users/{id}/posts` |
 
 Full interactive documentation is at `/docs` on the running API.
+
+## Deliberately not included / future work
+
+ShareKart runs on one free Render instance with a Neon database, so
+some common "production checklist" items were considered and
+intentionally skipped. Knowing *why* matters more than ticking boxes:
+
+- **Redis caching, horizontal scaling, load balancing, job queues,
+  circuit breakers, OpenTelemetry tracing** — these solve problems of
+  traffic and many instances. There is one free instance and a college
+  project's traffic; each would add cost and moving parts for no
+  measurable gain. The API is already stateless (JWT auth, no server
+  sessions), so scaling out later is possible if it is ever needed.
+- **Rate limiting is in-memory** (per IP, auth endpoints only). Correct
+  for one instance; a shared store such as Redis is the answer if the
+  API ever runs on several instances.
+- **httpOnly secure cookies instead of a localStorage JWT** — the
+  frontend and API are on different origins, so cookies would need
+  `SameSite=None; Secure` plus CSRF protection. The current trade-off:
+  a 60-minute token in `localStorage`, with all user text HTML-escaped
+  in the frontend to prevent XSS token theft. Moving to cookies is
+  future work if the two are ever served from one domain.
+- **Image lazy-loading / WebP** — the app has no images or uploads yet.
+  If item photos are added, this becomes relevant immediately.
+- **Automated backups and rollbacks** — these are platform features
+  (Neon point-in-time restore on paid plans; Render deploy history).
+  Manual rollback today: in Render, open the service's Events/Deploys
+  and redeploy the previous commit, or revert the commit in GitHub and
+  let auto-deploy pick it up.
+- **Optimistic UI and page transitions** — nice polish, but they add
+  state-reconciliation complexity and risk for little user value now.
+- **Formal RBAC framework** — authorization is already role- and
+  ownership-based checks (community admin/member, post owner, request
+  participant) enforced on the server. A framework would be ceremony
+  at this size.
+- **Idempotency keys** — duplicate borrow requests and help offers are
+  already rejected by server-side uniqueness checks, which covers the
+  double-submit case for this app's write endpoints.
+- **Brotli compression** — GZip (built into Starlette) is enabled
+  instead; Brotli's extra saving is small at this response size.

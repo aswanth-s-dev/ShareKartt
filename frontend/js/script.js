@@ -83,13 +83,29 @@ function getToken() {
     return localStorage.getItem("token");
 }
 
+// Fetch with a timeout, so a hung request cannot spin forever.
+// The limit is generous (60s) because the free Render backend
+// "sleeps" when idle and can take ~20s to wake up; a normal
+// request finishes in well under a second once it is awake.
+const API_TIMEOUT_MS = 60000;
+
+async function fetchWithTimeout(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, API_TIMEOUT_MS);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 // Talk to the backend. Adds your token, and turns errors into readable messages.
 async function api(path, options = {}) {
 
     let response;
 
     try {
-        response = await fetch(API_URL + path, {
+        response = await fetchWithTimeout(API_URL + path, {
             ...options,
             headers: {
                 "Content-Type": "application/json",
@@ -98,6 +114,9 @@ async function api(path, options = {}) {
             }
         });
     } catch (error) {
+        if (error && error.name === "AbortError") {
+            throw new Error("The server is taking too long to respond. It may be waking up - please try again in a moment.");
+        }
         throw new Error("Cannot reach the server. Is the backend running?");
     }
 
@@ -137,7 +156,7 @@ async function loadCurrentUser() {
     if (!token) { return null; }
 
     try {
-        const response = await fetch(API_URL + "/me", {
+        const response = await fetchWithTimeout(API_URL + "/me", {
             headers: { Authorization: "Bearer " + token }
         });
 
@@ -624,7 +643,21 @@ if (feed) {
         document.getElementById("homePriceField").hidden = event.target.value !== "rent";
     });
 
-    feed.innerHTML = '<p class="note">Loading items...</p>';
+    // Skeleton cards while the first load runs: they hold the same
+    // shape as real cards, so the page does not jump when data lands.
+    // aria-hidden because screen readers get the status text instead.
+    feed.innerHTML =
+        '<p class="visually-hidden" role="status">Loading items...</p>' +
+        Array(6).fill(
+            '<article class="post-card skeleton-card" aria-hidden="true">' +
+                '<div class="post-thumb skeleton-block"></div>' +
+                '<div class="post-body">' +
+                    '<div class="skeleton-line skeleton-title"></div>' +
+                    '<div class="skeleton-line"></div>' +
+                    '<div class="skeleton-line skeleton-short"></div>' +
+                '</div>' +
+            '</article>'
+        ).join("");
     refreshFeed();
 }
 

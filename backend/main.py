@@ -1,9 +1,16 @@
-from fastapi import FastAPI, Depends, HTTPException, Response
+from fastapi import FastAPI, Depends, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import text, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 import jwt
+import json
+import logging
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
 import models
@@ -55,11 +62,131 @@ app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5500",
-     "http://localhost:5500", 
+     "http://localhost:5500",
      "https://sharekart.onrender.com"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------
+# Middleware: compression, security headers, auth rate
+# limiting, and structured request logging.
+#
+# Middleware wraps every request/response. FastAPI runs the
+# LAST middleware added first (outermost), so the order below
+# means: logging sees everything (including 429s), then the
+# rate limiter, then security headers, then gzip, then CORS.
+# ---------------------------------------------------------
+
+# Compress larger JSON responses. GZip is built into
+# Starlette, so no new dependency; Brotli would compress a
+# little better but needs an extra package for a tiny gain
+# at this scale. Responses under 500 bytes are sent as-is
+# (compressing them saves nothing).
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+async def security_headers(request, call_next):
+    """Add the standard protective headers to every response."""
+    response = await call_next(request)
+    # Browsers must not guess a different content type than declared
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    # This API should never be framed inside another site (clickjacking)
+    response.headers["X-Frame-Options"] = "DENY"
+    # Do not leak API URLs to other sites via the Referer header
+    response.headers["Referrer-Policy"] = "no-referrer"
+    # The API needs no camera/microphone/location access
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    # HSTS: "only ever talk to me over HTTPS". Only send it when the
+    # request actually arrived over HTTPS (Render terminates TLS and
+    # sets X-Forwarded-Proto); sending it over plain HTTP in local
+    # dev would make browsers refuse http://localhost later.
+    # No Content-Security-Policy here: this service returns JSON, and
+    # a strict CSP would break the Swagger UI at /docs (inline scripts
+    # + CDN assets). Framing is already covered by X-Frame-Options.
+    if (request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto") == "https"):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
+app.add_middleware(BaseHTTPMiddleware, dispatch=security_headers)
+
+# Rate limiting for the auth endpoints only. Login and register are
+# the endpoints an attacker would hammer (password guessing, fake
+# accounts), so each IP address gets a budget of attempts per minute.
+#
+# Honest limitation: the counters live in this process's memory.
+# That is correct for ONE instance (our free Render service) but
+# would not be shared if the API ever ran on several instances, and
+# they reset on restart. The multi-instance answer is a shared
+# store such as Redis; that is future work, not needed yet.
+AUTH_RATE_LIMIT_MAX = 30        # attempts per window, per IP
+AUTH_RATE_LIMIT_WINDOW = 60     # window length in seconds
+_auth_attempts = defaultdict(deque)   # ip -> deque of attempt times
+
+
+def reset_auth_rate_limits():
+    """Forget all recorded auth attempts (used by the tests)."""
+    _auth_attempts.clear()
+
+
+def _client_ip(request):
+    # Behind Render's proxy the real client IP is the first entry of
+    # X-Forwarded-For; locally there is no proxy, so use the socket.
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def auth_rate_limit(request, call_next):
+    if request.method == "POST" and request.url.path in ("/auth/login", "/auth/register"):
+        now = time.monotonic()
+        attempts = _auth_attempts[_client_ip(request)]
+        # Drop attempts that have aged out of the window
+        while attempts and attempts[0] <= now - AUTH_RATE_LIMIT_WINDOW:
+            attempts.popleft()
+        if len(attempts) >= AUTH_RATE_LIMIT_MAX:
+            retry_after = max(1, int(AUTH_RATE_LIMIT_WINDOW - (now - attempts[0])) + 1)
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many attempts. Please wait a minute and try again."},
+                headers={"Retry-After": str(retry_after)},
+            )
+        attempts.append(now)
+    return await call_next(request)
+
+
+app.add_middleware(BaseHTTPMiddleware, dispatch=auth_rate_limit)
+
+# Structured request logging: one JSON line per request with the
+# method, path, status and how long it took. Reading these lines in
+# the Render logs is the free-tier version of latency monitoring:
+# sort by duration_ms and the slow endpoints (and the p95) show up.
+# Never log headers, tokens, passwords or request bodies.
+logger = logging.getLogger("sharekart.requests")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+
+async def log_requests(request, call_next):
+    started = time.perf_counter()
+    response = await call_next(request)
+    logger.info(json.dumps({
+        "method": request.method,
+        "path": request.url.path,
+        "status": response.status_code,
+        "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+    }))
+    return response
+
+
+app.add_middleware(BaseHTTPMiddleware, dispatch=log_requests)
 
 @app.get("/")
 def home():
@@ -120,7 +247,7 @@ def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
         raise HTTPException(status_code=401, detail="User not found")
     return user
 
-def post_to_dict(p, viewer=None, db=None):
+def post_to_dict(p, viewer=None, db=None, facts=None):
     data = {
         "id": p.id,
         "kind": p.kind,
@@ -138,8 +265,14 @@ def post_to_dict(p, viewer=None, db=None):
         "i_offered": False,
         "i_requested": False,
     }
-    # Extra facts that depend on WHO is looking at the post
-    if viewer is not None and db is not None:
+    # Extra facts that depend on WHO is looking at the post.
+    # For a single post we can query them directly; for a list,
+    # posts_to_dict() below precomputes them in bulk and passes
+    # them in as `facts`, so a page of 50 posts does not turn
+    # into 50 x 2 extra queries (the "N+1 query" problem).
+    if facts is not None:
+        data.update(facts)
+    elif viewer is not None and db is not None:
         data["is_mine"] = p.author_id == viewer.id
         if p.kind == "request":
             data["offer_count"] = db.query(models.HelpOffer).filter(
@@ -154,6 +287,58 @@ def post_to_dict(p, viewer=None, db=None):
                 models.BorrowRequest.status.in_(["pending", "approved", "active"]),
             ).first() is not None
     return data
+
+
+def posts_to_dict(posts, viewer, db):
+    """Convert a list of posts to dicts in a constant number of queries.
+
+    The naive version asks the database about every post one by one
+    (offer count? did I offer? did I request?), so 50 posts cost
+    about 100 extra queries. Here three grouped queries answer those
+    questions for the whole page at once, however big the page is.
+    Callers should also eager-load Post.author (joinedload) so the
+    author name does not lazy-load per post either.
+    """
+    if not posts:
+        return []
+    request_ids = [p.id for p in posts if p.kind == "request"]
+    offer_ids = [p.id for p in posts if p.kind != "request"]
+
+    offer_counts = {}
+    i_offered_ids = set()
+    if request_ids:
+        offer_counts = dict(
+            db.query(models.HelpOffer.post_id, func.count(models.HelpOffer.id))
+              .filter(models.HelpOffer.post_id.in_(request_ids))
+              .group_by(models.HelpOffer.post_id)
+              .all()
+        )
+        i_offered_ids = {
+            row[0] for row in db.query(models.HelpOffer.post_id).filter(
+                models.HelpOffer.post_id.in_(request_ids),
+                models.HelpOffer.helper_id == viewer.id,
+            ).all()
+        }
+
+    i_requested_ids = set()
+    if offer_ids:
+        i_requested_ids = {
+            row[0] for row in db.query(models.BorrowRequest.post_id).filter(
+                models.BorrowRequest.post_id.in_(offer_ids),
+                models.BorrowRequest.requester_id == viewer.id,
+                models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+            ).all()
+        }
+
+    return [
+        post_to_dict(p, facts={
+            "is_mine": p.author_id == viewer.id,
+            "offer_count": offer_counts.get(p.id, 0),
+            "i_offered": p.id in i_offered_ids,
+            "i_requested": p.id in i_requested_ids,
+        })
+        for p in posts
+    ]
 
 @app.post("/posts", response_model=schemas.PostOut, status_code=201)
 def create_post(data: schemas.PostCreate,
@@ -178,19 +363,28 @@ def create_post(data: schemas.PostCreate,
 @app.get("/posts", response_model=list[schemas.PostOut])
 def list_posts(terms: str | None = None,
                q: str | None = None,
+               # Pagination: ?limit=20&offset=40 returns items 41-60.
+               # The default matches the old fixed cap, so existing
+               # clients see exactly what they saw before. The bounds
+               # stop anyone asking for limit=1000000 in one request.
+               limit: int = Query(50, ge=1, le=100),
+               offset: int = Query(0, ge=0),
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
-    query = db.query(models.Post).filter(
-        models.Post.community_id.is_(None),
-        models.Post.status == "open",
-    )
+    query = (db.query(models.Post)
+               .options(joinedload(models.Post.author))
+               .filter(
+                   models.Post.community_id.is_(None),
+                   models.Post.status == "open",
+               ))
     if terms:
         query = query.filter(models.Post.terms == terms)
     if q:
         query = query.filter(models.Post.title.ilike(f"%{q}%"))
 
-    posts = query.order_by(models.Post.created_at.desc()).limit(50).all()
-    return [post_to_dict(p, current_user, db) for p in posts]
+    posts = (query.order_by(models.Post.created_at.desc(), models.Post.id.desc())
+                  .limit(limit).offset(offset).all())
+    return posts_to_dict(posts, current_user, db)
 
 @app.get("/me", response_model=schemas.UserOut)
 def me(current_user: models.User = Depends(get_current_user)):
@@ -242,28 +436,44 @@ def create_community(data: schemas.CommunityCreate,
 @app.get("/communities", response_model=list[schemas.CommunityOut])
 def list_communities(q: str | None = None,
                      mine: bool = False,
+                     limit: int = Query(50, ge=1, le=100),
+                     offset: int = Query(0, ge=0),
                      db: Session = Depends(get_db),
                      current_user: models.User = Depends(get_current_user)):
     query = db.query(models.Community)
     if q:
         query = query.filter(models.Community.name.ilike(f"%{q}%"))
-    communities = query.order_by(models.Community.name).limit(50).all()
+    communities = (query.order_by(models.Community.name)
+                        .limit(limit).offset(offset).all())
+
+    # Member counts and my own membership for the whole page in two
+    # grouped queries, instead of two queries per community (N+1).
+    ids = [c.id for c in communities]
+    member_counts = {}
+    my_rows = {}
+    if ids:
+        member_counts = dict(
+            db.query(models.CommunityMember.community_id,
+                     func.count(models.CommunityMember.id))
+              .filter(models.CommunityMember.community_id.in_(ids),
+                      models.CommunityMember.status == "active")
+              .group_by(models.CommunityMember.community_id)
+              .all()
+        )
+        my_rows = {
+            m.community_id: m
+            for m in db.query(models.CommunityMember).filter(
+                models.CommunityMember.community_id.in_(ids),
+                models.CommunityMember.user_id == current_user.id,
+            ).all()
+        }
 
     result = []
     for c in communities:
-        member_count = db.query(models.CommunityMember).filter(
-            models.CommunityMember.community_id == c.id,
-            models.CommunityMember.status == "active",
-        ).count()
-
-        my_row = db.query(models.CommunityMember).filter(
-            models.CommunityMember.community_id == c.id,
-            models.CommunityMember.user_id == current_user.id,
-        ).first()
-
+        my_row = my_rows.get(c.id)
         result.append(community_to_dict(
             c,
-            member_count,
+            member_counts.get(c.id, 0),
             my_row.status if my_row else None,
             my_row.role if my_row else None,
         ))
@@ -390,17 +600,22 @@ def create_community_post(community_id: int,
 @app.get("/communities/{community_id}/posts", response_model=list[schemas.PostOut])
 def list_community_posts(community_id: int,
                          kind: str | None = None,
+                         limit: int = Query(50, ge=1, le=100),
+                         offset: int = Query(0, ge=0),
                          db: Session = Depends(get_db),
                          current_user: models.User = Depends(get_current_user)):
     require_active_member(db, current_user, community_id)
-    query = db.query(models.Post).filter(
-        models.Post.community_id == community_id,
-        models.Post.status == "open",
-    )
+    query = (db.query(models.Post)
+               .options(joinedload(models.Post.author))
+               .filter(
+                   models.Post.community_id == community_id,
+                   models.Post.status == "open",
+               ))
     if kind:
         query = query.filter(models.Post.kind == kind)
-    posts = query.order_by(models.Post.created_at.desc()).limit(50).all()
-    return [post_to_dict(p, current_user, db) for p in posts]
+    posts = (query.order_by(models.Post.created_at.desc(), models.Post.id.desc())
+                  .limit(limit).offset(offset).all())
+    return posts_to_dict(posts, current_user, db)
 
 # ---------------------------------------------------------
 # Borrow requests
@@ -504,14 +719,23 @@ def request_item(post_id: int,
 
 
 @app.get("/me/requests", response_model=list[schemas.BorrowRequestOut])
-def my_requests(db: Session = Depends(get_db),
+def my_requests(limit: int = Query(100, ge=1, le=200),
+                offset: int = Query(0, ge=0),
+                db: Session = Depends(get_db),
                 current_user: models.User = Depends(get_current_user)):
+    # joinedload fetches each request's post, the post's author and
+    # the requester in the same query; without it request_to_dict
+    # lazy-loads them one row at a time (another N+1).
     rows = (db.query(models.BorrowRequest)
+              .options(joinedload(models.BorrowRequest.post)
+                           .joinedload(models.Post.author),
+                       joinedload(models.BorrowRequest.requester))
               .join(models.Post, models.Post.id == models.BorrowRequest.post_id)
               .filter(or_(models.BorrowRequest.requester_id == current_user.id,
                           models.Post.author_id == current_user.id))
-              .order_by(models.BorrowRequest.created_at.desc())
-              .limit(100)
+              .order_by(models.BorrowRequest.created_at.desc(),
+                        models.BorrowRequest.id.desc())
+              .limit(limit).offset(offset)
               .all())
     return [request_to_dict(r, current_user) for r in rows]
 
@@ -638,6 +862,7 @@ def list_offers(post_id: int,
     if post.author_id != current_user.id:
         raise HTTPException(status_code=403, detail="Only the person who asked can see the offers")
     offers = (db.query(models.HelpOffer)
+                .options(joinedload(models.HelpOffer.helper))
                 .filter(models.HelpOffer.post_id == post.id)
                 .order_by(models.HelpOffer.created_at.desc())
                 .all())
@@ -723,6 +948,7 @@ def list_messages(request_id: int,
                   current_user: models.User = Depends(get_current_user)):
     req = get_request_for_participant(db, request_id, current_user)
     rows = (db.query(models.Message)
+              .options(joinedload(models.Message.sender))
               .filter(models.Message.request_id == req.id)
               .order_by(models.Message.created_at, models.Message.id)
               .limit(200)
@@ -774,14 +1000,20 @@ def get_offer_for_participant(db, offer_id, user):
 
 
 @app.get("/me/offers", response_model=list[schemas.OfferThreadOut])
-def my_offers(db: Session = Depends(get_db),
+def my_offers(limit: int = Query(100, ge=1, le=200),
+              offset: int = Query(0, ge=0),
+              db: Session = Depends(get_db),
               current_user: models.User = Depends(get_current_user)):
     rows = (db.query(models.HelpOffer)
+              .options(joinedload(models.HelpOffer.post)
+                           .joinedload(models.Post.author),
+                       joinedload(models.HelpOffer.helper))
               .join(models.Post, models.Post.id == models.HelpOffer.post_id)
               .filter(or_(models.HelpOffer.helper_id == current_user.id,
                           models.Post.author_id == current_user.id))
-              .order_by(models.HelpOffer.created_at.desc())
-              .limit(100)
+              .order_by(models.HelpOffer.created_at.desc(),
+                        models.HelpOffer.id.desc())
+              .limit(limit).offset(offset)
               .all())
     return [offer_thread_to_dict(o, current_user) for o in rows]
 
@@ -792,6 +1024,7 @@ def list_offer_messages(offer_id: int,
                         current_user: models.User = Depends(get_current_user)):
     offer = get_offer_for_participant(db, offer_id, current_user)
     rows = (db.query(models.OfferMessage)
+              .options(joinedload(models.OfferMessage.sender))
               .filter(models.OfferMessage.offer_id == offer.id)
               .order_by(models.OfferMessage.created_at, models.OfferMessage.id)
               .limit(200)
@@ -891,16 +1124,19 @@ def update_profile(data: schemas.ProfileUpdate,
 
 @app.get("/users/{user_id}/posts", response_model=list[schemas.PostOut])
 def user_posts(user_id: int,
+               limit: int = Query(50, ge=1, le=100),
+               offset: int = Query(0, ge=0),
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
     posts = (db.query(models.Post)
+               .options(joinedload(models.Post.author))
                .filter(models.Post.author_id == user_id,
                        models.Post.community_id.is_(None),
                        models.Post.status == "open")
-               .order_by(models.Post.created_at.desc())
-               .limit(50)
+               .order_by(models.Post.created_at.desc(), models.Post.id.desc())
+               .limit(limit).offset(offset)
                .all())
-    return [post_to_dict(p, current_user, db) for p in posts]
+    return posts_to_dict(posts, current_user, db)
 
 
 @app.get("/communities/{community_id}/members", response_model=list[schemas.MemberOut])
