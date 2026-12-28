@@ -229,6 +229,405 @@ document.querySelectorAll(".bottom-nav a.active, .account-links a.active").forEa
 
 
 /* =========================
+   1c. ITEM DETAIL, GUIDELINES + BORROWING STEPPER
+   Clicking an item card (home, community, profile) opens one
+   shared detail sheet: full description, how borrowing works
+   (icon stepper), the guidelines for that kind of sharing, and
+   the request form. The same stepper, fed with real statuses,
+   shows progress on Tracking cards. One implementation, so the
+   three pages can never drift apart.
+========================= */
+
+const TERMS_INFO = {
+    lend:     { label: "Lend",     action: "Request to borrow", icon: "repeat" },
+    rent:     { label: "Rent",     action: "Request to rent",   icon: "tag"    },
+    giveaway: { label: "Giveaway", action: "Claim",             icon: "gift"   }
+};
+
+// "2h ago", "Yesterday" ... (shared copy for the detail sheet)
+function relativeTime(iso) {
+    let text = String(iso);
+    if (!/[zZ]|[+-]\d\d:?\d\d$/.test(text)) { text += "Z"; }
+    const seconds = Math.max(0, (Date.now() - new Date(text).getTime()) / 1000);
+    if (seconds < 60) { return "just now"; }
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) { return minutes + "m ago"; }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) { return hours + "h ago"; }
+    const days = Math.floor(hours / 24);
+    return days === 1 ? "Yesterday" : days + " days ago";
+}
+
+// The guidelines shown before someone requests an item. The first
+// three borrower rules are the core promise of the platform; the
+// rest adapt to lend / rent / giveaway. Owners see their side.
+function guidelinesFor(post) {
+    if (post.is_mine) {
+        return [
+            { icon: "messages-square", text: "Agree the pickup time and place in chat before handing the item over." },
+            { icon: "clipboard-check", text: "Check the item's condition together at handover" +
+                (post.terms === "giveaway" ? "." : " and again when it comes back.") },
+            { icon: "package-check", text: post.terms === "giveaway"
+                ? "Mark it as given in Tracking once it is collected, so the giveaway closes cleanly."
+                : "Mark handover and return in Tracking so the due date and history stay correct." },
+            { icon: "triangle-alert", text: "If something goes wrong, message the other person first and keep the chat as your record." }
+        ];
+    }
+    const rules = [
+        { icon: "shield-check", text: "Return the item in the same condition you received it." },
+        { icon: "messages-square", text: "Communicate with the owner about pickup and return." },
+        { icon: "triangle-alert", text: "Report any damage or issues immediately." }
+    ];
+    if (post.terms === "rent") {
+        rules.push({ icon: "wallet", text: "Agree the total rent and how you will pay before pickup." });
+        rules.push({ icon: "calendar-clock", text: "Return it by the due date in Tracking, or message the owner to extend." });
+    } else if (post.terms === "giveaway") {
+        rules.push({ icon: "clock", text: "Collect it promptly once the owner approves, or let them know if you cannot." });
+        rules.push({ icon: "heart-handshake", text: "It is yours to keep and use, not to resell." });
+    } else {
+        rules.push({ icon: "calendar-clock", text: "Return it by the due date in Tracking, or message the owner to extend." });
+    }
+    return rules;
+}
+
+// The borrowing journey as steps. `status` is a real request status
+// on Tracking cards, or "preview" in the detail sheet (nothing has
+// happened yet, so the first step is the current one).
+// Each step ends up done, current, overdue, or upcoming.
+function stepperSteps(terms, status, isOverdue) {
+    const giveaway = terms === "giveaway";
+    const steps = giveaway
+        ? [
+            { key: "requested", label: "Requested", icon: "send" },
+            { key: "approved", label: "Owner approves", icon: "check" },
+            { key: "handed", label: "Pickup", icon: "gift" }
+        ]
+        : [
+            { key: "requested", label: "Requested", icon: "send" },
+            { key: "approved", label: "Owner approves", icon: "check" },
+            { key: "handed", label: "Handover", icon: "handshake" },
+            { key: "returned", label: "Return", icon: "package-check" }
+        ];
+
+    // How many steps are fully finished for each status. The step
+    // after that is where the request is waiting right now.
+    const finished = {
+        preview: 0,
+        pending: 1,     // requested; waiting on the owner
+        approved: 2,    // waiting for handover / pickup
+        active: 3,      // with the borrower; waiting for return
+        returned: 4,
+        completed: 3
+    }[status];
+
+    steps.forEach(function (step, index) {
+        if (finished === undefined || index < finished) {
+            step.state = finished === undefined ? "upcoming" : "done";
+        } else if (index === finished) {
+            step.state = isOverdue ? "overdue" : "current";
+        } else {
+            step.state = "upcoming";
+        }
+    });
+    return steps;
+}
+
+// The stepper card: navy header strip (status + expected date, like
+// an order-tracking card), then icon circles joined by a line that
+// fills in as steps complete. `dates` maps step key -> timestamp.
+function stepperHtml(options) {
+    const steps = stepperSteps(options.terms, options.status, options.isOverdue);
+    const dates = options.dates || {};
+
+    const items = steps.map(function (step) {
+        const icon = step.state === "done" ? "check" : step.icon;
+        const date = dates[step.key]
+            ? '<span class="stepper-date">' + escapeHtml(formatDate(dates[step.key])) + '</span>'
+            : '';
+        return '<li class="stepper-step is-' + step.state + '">' +
+            '<span class="stepper-icon"><i data-lucide="' + icon + '"></i></span>' +
+            '<span class="stepper-label">' + escapeHtml(step.label) + '</span>' +
+            date +
+            '</li>';
+    }).join("");
+
+    return '<div class="stepper' + (options.isOverdue ? " is-overdue" : "") + '">' +
+        '<div class="stepper-head">' +
+            '<div><span class="stepper-head-label">' + escapeHtml(options.headLabel) + '</span>' +
+            '<strong>' + escapeHtml(options.headValue) + '</strong></div>' +
+            '<div class="stepper-head-right"><span class="stepper-head-label">' +
+                escapeHtml(options.expectedLabel) + '</span>' +
+            '<strong>' + escapeHtml(options.expectedValue) + '</strong></div>' +
+        '</div>' +
+        '<ol class="stepper-steps">' + items + '</ol>' +
+        '</div>';
+}
+
+// Declined / cancelled requests get a quiet end state instead of a
+// progress line that would imply they are still moving.
+function terminalHtml(status) {
+    const declined = status === "declined";
+    return '<div class="stepper stepper-terminal">' +
+        '<div class="stepper-head">' +
+            '<div><span class="stepper-head-label">Status</span>' +
+            '<strong>' + (declined ? "Declined" : "Cancelled") + '</strong></div>' +
+            '<div class="stepper-head-right"><span class="stepper-head-label">Expected</span>' +
+            '<strong>No further steps</strong></div>' +
+        '</div>' +
+        '<p class="stepper-terminal-note"><i data-lucide="' + (declined ? "circle-x" : "ban") + '"></i>' +
+        (declined
+            ? "The owner declined this request. The item stays available for others."
+            : "This request was cancelled, so nothing is owed either way.") +
+        '</p></div>';
+}
+
+/* ----- the item detail sheet ----- */
+
+let itemModalTrigger = null;   // card/button focus returns here on close
+
+function closeItemDetail() {
+    const backdrop = document.getElementById("itemModalBackdrop");
+    if (backdrop) { backdrop.remove(); }
+    document.body.classList.remove("modal-open");
+    document.removeEventListener("keydown", itemModalKeys, true);
+    if (itemModalTrigger && document.contains(itemModalTrigger)) {
+        // The trigger may have been disabled by a successful request;
+        // fall back to the card title so focus is never lost.
+        const card = itemModalTrigger.closest
+            ? itemModalTrigger.closest(".post-card") : null;
+        const fallback = card ? card.querySelector("[data-open-item]") : null;
+        (itemModalTrigger.disabled && fallback ? fallback : itemModalTrigger).focus();
+    }
+    itemModalTrigger = null;
+}
+
+// Esc closes; Tab stays inside the sheet while it is open.
+function itemModalKeys(event) {
+    const modal = document.querySelector(".item-modal");
+    if (!modal) { return; }
+    if (event.key === "Escape") {
+        event.preventDefault();
+        closeItemDetail();
+        return;
+    }
+    if (event.key !== "Tab") { return; }
+    const focusable = modal.querySelectorAll(
+        'button:not([disabled]), a[href], textarea, input:not([disabled]), [tabindex="-1"]');
+    if (!focusable.length) { return; }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+// Open the detail sheet for one offer post. `trigger` is the card or
+// button that opened it (focus returns there). With focusRequest,
+// the view lands on the request form (borrow button behaviour).
+function openItemDetail(post, trigger, focusRequest) {
+    closeItemDetail();
+    itemModalTrigger = trigger || null;
+
+    const info = TERMS_INFO[post.terms] || TERMS_INFO.lend;
+    const available = !post.status || post.status === "open";
+    const price = post.price != null
+        ? '<span class="item-price">₹' + escapeHtml(post.price) + '/day</span>' : '';
+    const statusNote = available ? ""
+        : '<span class="status status-' + escapeHtml(post.status) + '">' +
+          escapeHtml(post.status) + '</span>';
+
+    const guidelines = guidelinesFor(post).map(function (rule) {
+        return '<li><i data-lucide="' + rule.icon + '"></i><span>' +
+            escapeHtml(rule.text) + '</span></li>';
+    }).join("");
+
+    // Bottom section: request form, or why there is no form.
+    let actionHtml;
+    if (post.is_mine) {
+        actionHtml = '<p class="note">This is your item. Requests for it appear in ' +
+            'Messages and Tracking.</p>';
+    } else if (post.i_requested) {
+        actionHtml = '<p class="note"><strong>Request sent.</strong> ' +
+            'Continue the conversation in Messages, and follow progress in Tracking.</p>';
+    } else if (!available) {
+        actionHtml = '<p class="note">This item is not available right now.</p>';
+    } else {
+        actionHtml =
+            '<form class="item-request-form" id="itemRequestForm" novalidate>' +
+                '<h3 id="itemRequestHeading" tabindex="-1">' + escapeHtml(info.action) + '</h3>' +
+                '<label for="itemRequestMessage">Message for the owner (optional)</label>' +
+                '<textarea id="itemRequestMessage" rows="3" maxlength="500" ' +
+                    'placeholder="When you need it, when you can pick it up…"></textarea>' +
+                '<label class="agree-row" for="itemAgree">' +
+                    '<input type="checkbox" id="itemAgree">' +
+                    '<span>I understand and agree to follow these guidelines</span>' +
+                '</label>' +
+                '<button type="submit" class="card-action" id="itemRequestSubmit" disabled>' +
+                    'Send request</button>' +
+            '</form>';
+    }
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "itemModalBackdrop";
+    backdrop.className = "item-modal-backdrop";
+    backdrop.innerHTML =
+        '<div class="item-modal" role="dialog" aria-modal="true" ' +
+            'aria-labelledby="itemModalTitle">' +
+            '<button type="button" class="item-modal-close" aria-label="Close details">' +
+                '<i data-lucide="x"></i></button>' +
+            '<div class="item-modal-scroll">' +
+                '<div class="item-head type-' + escapeHtml(post.terms || "lend") + '">' +
+                    '<span class="item-head-icon"><i data-lucide="' + info.icon + '"></i></span>' +
+                    '<div class="grow">' +
+                        '<h2 id="itemModalTitle">' + escapeHtml(post.title) + '</h2>' +
+                        '<p class="item-meta">' +
+                            '<span class="badge item-badge">' + info.label + '</span>' + price + statusNote +
+                        '</p>' +
+                        '<p class="note">' +
+                            (post.is_mine ? "Shared by you"
+                                          : "Shared by " + escapeHtml(post.author_name)) +
+                            ' · ' + escapeHtml(relativeTime(post.created_at)) + '</p>' +
+                    '</div>' +
+                '</div>' +
+                '<p class="item-desc">' +
+                    escapeHtml(post.description || "The owner has not added any details yet. Ask in chat after requesting.") +
+                '</p>' +
+                stepperHtml({
+                    terms: post.terms,
+                    status: "preview",
+                    headLabel: "How it works",
+                    headValue: post.terms === "giveaway" ? "Claiming this item" : "Borrowing this item",
+                    expectedLabel: post.terms === "giveaway" ? "Return" : "Due date",
+                    expectedValue: post.terms === "giveaway"
+                        ? "No return needed"
+                        : "Set when the owner approves"
+                }) +
+                '<section class="guidelines" aria-labelledby="guidelinesHeading">' +
+                    '<h3 id="guidelinesHeading"><i data-lucide="scroll-text"></i>' +
+                    (post.is_mine ? "Owner guidelines" : "Borrowing guidelines") + '</h3>' +
+                    '<ul>' + guidelines + '</ul>' +
+                '</section>' +
+                actionHtml +
+            '</div>' +
+        '</div>';
+
+    document.body.appendChild(backdrop);
+    document.body.classList.add("modal-open");
+    document.addEventListener("keydown", itemModalKeys, true);
+    renderIcons();
+
+    backdrop.addEventListener("mousedown", function (event) {
+        if (event.target === backdrop) { closeItemDetail(); }
+    });
+    backdrop.querySelector(".item-modal-close")
+        .addEventListener("click", closeItemDetail);
+
+    const form = backdrop.querySelector("#itemRequestForm");
+    if (form) {
+        const agree = form.querySelector("#itemAgree");
+        const submit = form.querySelector("#itemRequestSubmit");
+        const messageBox = form.querySelector("#itemRequestMessage");
+        attachCounter(messageBox);
+
+        // The guidelines checkbox is the gate: no tick, no request.
+        agree.addEventListener("change", function () {
+            submit.disabled = !agree.checked;
+        });
+
+        form.addEventListener("submit", async function (event) {
+            event.preventDefault();
+            if (!agree.checked) { return; }
+            const restore = setBusy(submit, "Sending…");
+            try {
+                const created = await api("/posts/" + post.id + "/requests", {
+                    method: "POST",
+                    body: JSON.stringify({ message: messageBox.value.trim() || null })
+                });
+                if (!created) { restore(); return; }
+                post.i_requested = true;
+                // Flip every borrow button for this item on the page
+                // to its disabled "Request sent" state.
+                document.querySelectorAll(
+                    'button[data-act="borrow"][data-id="' + post.id + '"]'
+                ).forEach(function (button) {
+                    button.disabled = true;
+                    button.removeAttribute("data-act");
+                    button.textContent = "Request sent";
+                });
+                closeItemDetail();
+                toast("Request sent. Chat with the owner in Messages; " +
+                      "follow progress in Tracking.", "success");
+            } catch (error) {
+                // Includes the 409 "already have an open request".
+                toast(error.message, "error");
+                restore();
+                submit.disabled = !agree.checked;
+            }
+        });
+
+        if (focusRequest) {
+            form.querySelector("#itemRequestHeading").scrollIntoView({ block: "start" });
+            agree.focus();
+        }
+    }
+
+    if (!focusRequest || !form) {
+        backdrop.querySelector(".item-modal-close").focus();
+    }
+}
+
+// Make offer cards in a container open the detail sheet: click
+// anywhere except buttons/links/inputs, or Enter/Space on the
+// focusable title. getPost(id) returns the page's post object.
+function makeCardsClickable(container, getPost) {
+    if (!container) { return; }
+
+    container.addEventListener("click", function (event) {
+        if (event.target.closest("button, a, input, textarea, select, label, .offer-list")) {
+            return;
+        }
+        const card = event.target.closest(".post-card[data-post-id]");
+        if (!card) { return; }
+        const post = getPost(Number(card.dataset.postId));
+        if (post && post.kind !== "request") {
+            openItemDetail(post, card.querySelector("[data-open-item]") || card, false);
+        }
+    });
+
+    container.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" && event.key !== " ") { return; }
+        const title = event.target.closest("[data-open-item]");
+        if (!title) { return; }
+        const card = title.closest(".post-card[data-post-id]");
+        const post = card && getPost(Number(card.dataset.postId));
+        if (post && post.kind !== "request") {
+            event.preventDefault();
+            openItemDetail(post, title, false);
+        }
+    });
+}
+
+// Card markup helpers so all three lists mark cards the same way.
+function cardAttrs(post) {
+    return post.kind === "request"
+        ? ''
+        : ' data-post-id="' + post.id + '"';
+}
+function cardTitle(post) {
+    if (post.kind === "request") {
+        return '<h3>' + escapeHtml(post.title) + '</h3>';
+    }
+    return '<h3 class="post-title" tabindex="0" role="button" data-open-item ' +
+        'aria-label="View details for ' + escapeHtml(post.title) + '">' +
+        escapeHtml(post.title) + '</h3>';
+}
+
+
+/* =========================
    2. PASSWORD VISIBILITY
    Works for every .password-toggle button on any page
 ========================= */
@@ -691,23 +1090,8 @@ if (feed) {
         renderFeed();
     }
 
-    // Ask for an item -> POST /posts/{id}/requests, then open the chat
-    async function requestItem(id, button) {
-        const text = window.prompt("Add a short message for the owner (optional):", "");
-        if (text === null) { return; }
-        const restore = setBusy(button, "Sending\u2026");
-        try {
-            const created = await api("/posts/" + id + "/requests", {
-                method: "POST",
-                body: JSON.stringify({ message: text.trim() || null })
-            });
-            window.location.href = "messages.html#r" + created.id;
-            return;
-        } catch (error) {
-            notify(error.message, "error");
-        }
-        restore();
-    }
+    // Requesting an item happens in the shared detail sheet
+    // (openItemDetail), which shows the guidelines first.
 
     // Delete your own post -> DELETE /posts/{id}
     async function deletePost(id, button) {
@@ -793,14 +1177,14 @@ if (feed) {
             : '';
 
         return (
-            '<article class="post-card type-' + escapeHtml(post.terms || "lend") + '">' +
+            '<article class="post-card clickable type-' + escapeHtml(post.terms || "lend") + '"' + cardAttrs(post) + '>' +
                 '<div class="post-thumb">' +
                     '<i data-lucide="' + info.icon + '"></i>' +
                     '<span class="badge">' + info.label + '</span>' +
                     (post.price != null ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '') +
                 '</div>' +
                 '<div class="post-body">' +
-                    '<h3>' + escapeHtml(post.title) + '</h3>' +
+                    cardTitle(post) +
                     '<p class="post-where"><i data-lucide="globe"></i>Public</p>' +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
@@ -840,8 +1224,15 @@ if (feed) {
         const button = event.target.closest("button[data-act]");
         if (!button) { return; }
         const id = Number(button.dataset.id);
-        if (button.dataset.act === "borrow") { requestItem(id, button); }
+        if (button.dataset.act === "borrow") {
+            const post = posts.find(function (p) { return p.id === id; });
+            if (post) { openItemDetail(post, button, true); }
+        }
         if (button.dataset.act === "delete-post") { deletePost(id, button); }
+    });
+
+    makeCardsClickable(feed, function (id) {
+        return posts.find(function (p) { return p.id === id; });
     });
 
     filterButtons.forEach(function (button) {
@@ -1219,14 +1610,14 @@ if (communityApp) {
         const info = typeInfo[post.terms] || typeInfo.lend;
 
         return (
-            '<article class="post-card type-' + (post.terms || "lend") + '">' +
+            '<article class="post-card clickable type-' + (post.terms || "lend") + '"' + cardAttrs(post) + '>' +
                 '<div class="post-thumb">' +
                     '<i data-lucide="' + info.icon + '"></i>' +
                     '<span class="badge">' + info.label + '</span>' +
                     (post.price != null ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '') +
                 '</div>' +
                 '<div class="post-body">' +
-                    '<h3>' + escapeHtml(post.title) + '</h3>' +
+                    cardTitle(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
                         '<span class="avatar">' + escapeHtml(initials(post.author_name)) + '</span>' +
@@ -1463,25 +1854,8 @@ if (communityApp) {
         }
     }
 
-   // Ask for an item (lend / rent / giveaway) -> POST /posts/{id}/requests
-async function requestItem(id, button) {
-    const text = window.prompt("Add a short message for the owner (optional):", "");
-    if (text === null) { return; }
-    const restore = setBusy(button, "Sending\u2026");
-    try {
-        const created = await api("/posts/" + id + "/requests", {
-            method: "POST",
-            body: JSON.stringify({ message: text.trim() || null })
-        });
-
-        // Open the chat for this request (messages.html#12 opens request 12)
-        window.location.href = "messages.html#r" + created.id;
-        return;
-    } catch (error) {
-        notify(error.message, "error");
-        restore();
-    }
-}
+    // Requesting an item happens in the shared detail sheet
+    // (openItemDetail), which shows the guidelines first.
 
     // Offer help on someone's request -> POST /posts/{id}/offers
     async function offerHelp(id, button) {
@@ -1674,10 +2048,17 @@ async function requestItem(id, button) {
             decideRequest(Number(button.dataset.uid), act, button);
         }
 
-        if (act === "borrow") { requestItem(Number(button.dataset.id), button); }
+        if (act === "borrow") {
+            const post = posts.find(function (p) { return p.id === Number(button.dataset.id); });
+            if (post) { openItemDetail(post, button, true); }
+        }
         if (act === "help") { offerHelp(Number(button.dataset.id), button); }
         if (act === "view-offers") { toggleOffers(Number(button.dataset.id), button); }
         if (act === "delete-post") { deletePost(Number(button.dataset.id), button); }
+    });
+
+    makeCardsClickable(communityApp, function (id) {
+        return posts.find(function (p) { return p.id === id; });
     });
 
     communityApp.addEventListener("submit", async function (event) {
@@ -2273,14 +2654,14 @@ if (profileApp) {
             : '';
 
         return (
-            '<article class="post-card type-' + escapeHtml(post.terms || "lend") + '">' +
+            '<article class="post-card clickable type-' + escapeHtml(post.terms || "lend") + '"' + cardAttrs(post) + '>' +
                 '<div class="post-thumb">' +
                     '<i data-lucide="' + info.icon + '"></i>' +
                     '<span class="badge">' + info.label + '</span>' +
                     (post.price != null ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '') +
                 '</div>' +
                 '<div class="post-body">' +
-                    '<h3>' + escapeHtml(post.title) + '</h3>' +
+                    cardTitle(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta"><span>' + escapeHtml(timeAgo(post.created_at)) + '</span></div>' +
                     '<div class="card-actions">' + main + del + '</div>' +
@@ -2409,22 +2790,8 @@ if (profileApp) {
         }
     }
 
-    async function requestItem(id, button) {
-        const text = window.prompt("Add a short message for the owner (optional):", "");
-        if (text === null) { return; }
-        const restore = setBusy(button, "Sending\u2026");
-        try {
-            const created = await api("/posts/" + id + "/requests", {
-                method: "POST",
-                body: JSON.stringify({ message: text.trim() || null })
-            });
-            window.location.href = "messages.html#r" + created.id;
-            return;
-        } catch (error) {
-            say(error.message, "error");
-            restore();
-        }
-    }
+    // Requesting an item happens in the shared detail sheet
+    // (openItemDetail), which shows the guidelines first.
 
     async function deletePost(id, button) {
         if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
@@ -2454,8 +2821,15 @@ if (profileApp) {
 
         if (act === "edit-profile") { editing = true; render(); document.getElementById("pName").focus(); }
         if (act === "cancel-edit") { editing = false; render(); }
-        if (act === "borrow") { requestItem(Number(button.dataset.id), button); }
+        if (act === "borrow") {
+            const post = posts.find(function (p) { return p.id === Number(button.dataset.id); });
+            if (post) { openItemDetail(post, button, true); }
+        }
         if (act === "delete-post") { deletePost(Number(button.dataset.id), button); }
+    });
+
+    makeCardsClickable(profileApp, function (id) {
+        return posts.find(function (p) { return p.id === id; });
     });
 
     profileApp.addEventListener("submit", function (event) {
@@ -2540,25 +2914,45 @@ if (trackingApp) {
         });
     }
 
-    // One timeline step: label + date, or a dimmed "not yet" step
-    function step(label, iso) {
-        return '<li class="track-step' + (iso ? " done" : "") + '">' +
-            '<span class="track-dot" aria-hidden="true"></span>' +
-            '<span class="track-step-label">' + escapeHtml(label) + '</span>' +
-            '<span class="track-step-date">' + (iso ? escapeHtml(formatDate(iso)) : "—") + '</span>' +
-            '</li>';
-    }
-
-    function timeline(r) {
-        let steps = step("Requested", r.created_at) +
-            step("Approved", r.approved_at) +
-            step("Handed over", r.handed_over_at);
-        if (r.terms === "giveaway") {
-            steps += step("Completed", r.completed_at);
-        } else {
-            steps += step("Due", r.due_at) + step("Returned", r.returned_at);
+    // The borrowing stepper for this request: header strip with the
+    // current status and expected return, icon steps with the real
+    // dates under the finished ones. Declined/cancelled requests get
+    // a muted end state instead of a progress line.
+    function progress(r) {
+        if (r.status === "declined" || r.status === "cancelled") {
+            return terminalHtml(r.status);
         }
-        return '<ol class="track-timeline">' + steps + '</ol>';
+
+        let expectedLabel = "Expected return";
+        let expectedValue;
+        if (r.terms === "giveaway") {
+            expectedLabel = "Return";
+            expectedValue = "No return needed";
+        } else if (r.status === "returned") {
+            expectedLabel = "Returned";
+            expectedValue = r.returned_at ? formatDate(r.returned_at) : "Done";
+        } else if (r.due_at) {
+            expectedValue = formatDate(r.due_at) +
+                (r.status === "active" ? " · " + relativeDue(r) : "");
+        } else {
+            expectedValue = "Set at approval";
+        }
+
+        return stepperHtml({
+            terms: r.terms,
+            status: r.status,
+            isOverdue: r.is_overdue,
+            headLabel: "Status",
+            headValue: r.is_overdue ? "Overdue" : statusLabel(r),
+            expectedLabel: expectedLabel,
+            expectedValue: expectedValue,
+            dates: {
+                requested: r.created_at,
+                approved: r.approved_at,
+                handed: r.handed_over_at,
+                returned: r.returned_at
+            }
+        });
     }
 
     // The buttons this person may press right now (same rules as the
@@ -2638,10 +3032,6 @@ if (trackingApp) {
             : "Owner: " + r.other_name;
 
         let facts = "";
-        if (r.due_at && r.status === "active") {
-            facts += '<span><strong>' + escapeHtml(relativeDue(r)) + '</strong> (' +
-                escapeHtml(formatDate(r.due_at)) + ')</span>';
-        }
         if (r.duration_days) {
             facts += '<span>Period <strong>' + r.duration_days + (r.duration_days === 1 ? " day" : " days") + '</strong></span>';
         }
@@ -2656,17 +3046,10 @@ if (trackingApp) {
                     '<p class="note">' + escapeHtml(termsText[r.terms] || r.terms || "") +
                         ' · ' + escapeHtml(who) + '</p>' +
                 '</div>' +
-                '<span class="status status-' + escapeHtml(r.status) + '">' + escapeHtml(statusLabel(r)) + '</span>' +
-                (r.is_overdue ? '<span class="status status-overdue">Overdue</span>' : '') +
             '</div>' +
-            (r.is_overdue
-                ? '<p class="track-overdue">' + escapeHtml(relativeDue(r)) +
-                  (r.due_at ? ' \u2014 was due ' + escapeHtml(formatDate(r.due_at)) : '') +
-                  '. ' + (r.i_am_owner ? 'Follow up with the borrower.' : 'Please return it or message the owner.') + '</p>'
-                : '') +
+            progress(r) +
             (nextStep(r) ? '<p class="next-step">' + escapeHtml(nextStep(r)) + '</p>' : '') +
             (facts ? '<div class="track-facts">' + facts + '</div>' : '') +
-            timeline(r) +
             actions(r) +
             '</article>';
     }
