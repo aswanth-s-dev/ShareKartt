@@ -192,6 +192,197 @@ function sessionExpired() {
     window.location.href = "login.html";
 }
 
+
+/* =========================
+   1d. PROFILE PICTURES
+   A photo (uploaded data URL, or Google https URL) fills the
+   same circle the initials used to. Every avatar in the app
+   goes through avatarHtml()/setAvatarElement() so the fallback
+   can never be forgotten on one page.
+========================= */
+
+// "AS" from "Aswanth S" (first letters of the first two words)
+function initialsOf(name) {
+    return String(name || "?")
+        .split(" ")
+        .map(function (part) { return part.charAt(0); })
+        .join("")
+        .slice(0, 2)
+        .toUpperCase() || "?";
+}
+
+// Only ever render avatar values the server could legitimately have
+// stored: an uploaded image data URL, or an https URL (Google). Any
+// other value (javascript:, http:, garbage) falls back to initials,
+// so a bad value can never become an injected src.
+function safeAvatarSrc(avatar) {
+    if (typeof avatar !== "string") { return null; }
+    if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(avatar)) {
+        return avatar;
+    }
+    if (/^https:\/\//.test(avatar)) { return avatar; }
+    return null;
+}
+
+// Avatar circle markup: photo when there is one, initials otherwise.
+// `classes` carries the size variant ("avatar", "avatar avatar-lg",
+// "c-logo c-logo-lg avatar-round", ...).
+function avatarHtml(name, avatar, classes) {
+    const src = safeAvatarSrc(avatar);
+    const cls = classes || "avatar";
+    if (src) {
+        return '<span class="' + cls + '">' +
+            '<img src="' + escapeHtml(src) + '" alt="' +
+            escapeHtml(name) + '\'s profile picture" loading="lazy">' +
+            '</span>';
+    }
+    return '<span class="' + cls + '">' + escapeHtml(initialsOf(name)) + '</span>';
+}
+
+// Same, for an element that already exists in the page (topbar
+// button, chat header). Keeps the element and its listeners.
+function setAvatarElement(element, name, avatar) {
+    if (!element) { return; }
+    const src = safeAvatarSrc(avatar);
+    element.textContent = "";
+    if (src) {
+        const img = document.createElement("img");
+        img.src = src;
+        img.alt = name + "'s profile picture";
+        element.appendChild(img);
+    } else {
+        element.textContent = initialsOf(name);
+    }
+    element.title = name;
+}
+
+// Centre-crop maths for turning any photo into a square avatar:
+// the largest centred square, scaled to `size` x `size` pixels.
+// Pure function, so it can be unit-checked without a browser.
+function avatarCropRect(width, height, size) {
+    const side = Math.min(width, height);
+    return {
+        sx: Math.floor((width - side) / 2),
+        sy: Math.floor((height - side) / 2),
+        side: side,
+        size: size || 256
+    };
+}
+
+// Turn a chosen file into a small square JPEG data URL (256x256,
+// quality 0.85 -- typically 15-40 KB). Resizing here, in the browser,
+// is what makes storing the photo in the database reasonable: the
+// original phone photo might be 5 MB, the avatar never is.
+// Rejects with a readable message for non-images / huge originals.
+function fileToAvatarDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+        if (!file || !/^image\//.test(file.type || "")) {
+            reject(new Error("Please choose an image file (JPG, PNG or WebP)."));
+            return;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+            reject(new Error("That image is over 10 MB. Please choose a smaller one."));
+            return;
+        }
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = function () {
+            URL.revokeObjectURL(url);
+            try {
+                const crop = avatarCropRect(img.naturalWidth, img.naturalHeight, 256);
+                const canvas = document.createElement("canvas");
+                canvas.width = crop.size;
+                canvas.height = crop.size;
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(img, crop.sx, crop.sy, crop.side, crop.side,
+                              0, 0, crop.size, crop.size);
+                resolve(canvas.toDataURL("image/jpeg", 0.85));
+            } catch (error) {
+                reject(new Error("That image could not be read. Please try another."));
+            }
+        };
+        img.onerror = function () {
+            URL.revokeObjectURL(url);
+            reject(new Error("That image could not be read. Please try another."));
+        };
+        img.src = url;
+    });
+}
+
+// Google sign-in (login + register pages). The server decides whether
+// this exists: GET /auth/config returns a client ID only when
+// GOOGLE_CLIENT_ID is set. Until then nothing loads, no button shows,
+// and the pages look exactly as before. When configured, Google's own
+// button renders; Google hands us an ID token ("credential"), which
+// the SERVER verifies -- we never decode or trust it here.
+function setupGoogleSignIn(messageEl) {
+    const box = document.getElementById("googleSignIn");
+    const buttonHost = document.getElementById("googleButton");
+    if (!box || !buttonHost) { return; }
+
+    fetchWithTimeout(API_URL + "/auth/config")
+        .then(function (response) { return response.ok ? response.json() : null; })
+        .then(function (config) {
+            if (!config || !config.google_client_id) { return; }
+
+            const script = document.createElement("script");
+            script.src = "https://accounts.google.com/gsi/client";
+            script.async = true;
+            script.onload = function () {
+                if (!window.google || !google.accounts) { return; }
+                google.accounts.id.initialize({
+                    client_id: config.google_client_id,
+                    callback: function (response) {
+                        handleGoogleCredential(response.credential, messageEl);
+                    }
+                });
+                google.accounts.id.renderButton(buttonHost, {
+                    type: "standard",
+                    theme: "outline",
+                    size: "large",
+                    text: "continue_with",
+                    shape: "pill",
+                    width: 320
+                });
+                box.hidden = false;
+            };
+            // If Google's script cannot load, the password form still
+            // works and no broken button is shown.
+            document.head.appendChild(script);
+        })
+        .catch(function () { /* server unreachable: password form only */ });
+}
+
+async function handleGoogleCredential(credential, messageEl) {
+    try {
+        const response = await fetchWithTimeout(API_URL + "/auth/google", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ credential: credential })
+        });
+        const data = await response.json().catch(function () { return null; });
+        if (response.ok && data && data.access_token) {
+            // Same token, same storage as password login.
+            localStorage.setItem("token", data.access_token);
+            window.location.href = "index.html";
+            return;
+        }
+        const text = response.status === 429
+            ? "Too many sign-in attempts. Please wait a minute and try again."
+            : (data && typeof data.detail === "string"
+                ? data.detail
+                : "Google sign-in failed. Please try again.");
+        if (messageEl) { showMessage(messageEl, text, "error"); }
+        else { toast(text, "error"); }
+    } catch (error) {
+        const text = error.name === "AbortError"
+            ? "The server is taking too long to respond. It may be waking up - please try again in a moment."
+            : "Cannot reach the server. Check your connection and try again.";
+        if (messageEl) { showMessage(messageEl, text, "error"); }
+        else { toast(text, "error"); }
+    }
+}
+
 // Search boxes get a clear (\u00D7) button that appears once you type.
 // Clearing fires the same "input" event typing does, so each page's
 // existing search handler refreshes the list by itself.
@@ -487,10 +678,12 @@ function openItemDetail(post, trigger, focusRequest) {
                         '<p class="item-meta">' +
                             '<span class="badge item-badge">' + info.label + '</span>' + price + statusNote +
                         '</p>' +
-                        '<p class="note">' +
+                        '<p class="note item-author">' +
+                            avatarHtml(post.author_name, post.author_avatar) +
+                            '<span>' +
                             (post.is_mine ? "Shared by you"
                                           : "Shared by " + escapeHtml(post.author_name)) +
-                            ' · ' + escapeHtml(relativeTime(post.created_at)) + '</p>' +
+                            ' · ' + escapeHtml(relativeTime(post.created_at)) + '</span></p>' +
                     '</div>' +
                 '</div>' +
                 '<p class="item-desc">' +
@@ -777,8 +970,7 @@ if (protectedPages.includes(currentPage)) {
 
     loadCurrentUser().then(function (user) {
         if (user && avatar) {
-            avatar.textContent = user.name.charAt(0).toUpperCase();
-            avatar.title = user.name;
+            setAvatarElement(avatar, user.name, user.avatar);
             document.getElementById("menuName").textContent = user.name;
             document.getElementById("menuEmail").textContent = user.email;
         }
@@ -821,6 +1013,8 @@ const loginForm = document.getElementById("loginForm");
 if (loginForm) {
 
     const message = document.getElementById("formMessage");
+
+    setupGoogleSignIn(message);
 
     // If we arrived here because a session expired, say so.
     try {
@@ -895,6 +1089,8 @@ const registerForm = document.getElementById("registerForm");
 if (registerForm) {
 
     const message = document.getElementById("formMessage");
+
+    setupGoogleSignIn(message);
 
     registerForm.addEventListener("submit", async function (event) {
 
@@ -985,15 +1181,6 @@ if (feed) {
     let searchTimer = null;
 
     /* ----- small helpers ----- */
-
-    function getInitials(name) {
-        return name
-            .split(" ")
-            .map(function (part) { return part.charAt(0); })
-            .join("")
-            .slice(0, 2)
-            .toUpperCase();
-    }
 
     // "2h ago", "Yesterday" ...
     function timeAgo(iso) {
@@ -1188,7 +1375,7 @@ if (feed) {
                     '<p class="post-where"><i data-lucide="globe"></i>Public</p>' +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
-                        '<span class="avatar">' + escapeHtml(getInitials(post.author_name)) + '</span>' +
+                        avatarHtml(post.author_name, post.author_avatar) +
                         '<a class="user-link" href="profile.html#' + post.author_id + '">' + escapeHtml(post.is_mine ? "You" : post.author_name) + '</a>' +
                         '<span>&middot;</span>' +
                         '<span>' + escapeHtml(timeAgo(post.created_at)) + '</span>' +
@@ -1596,7 +1783,7 @@ if (communityApp) {
         return '<div class="offer-list">' + offers.map(function (o) {
             return (
                 '<div class="offer-row">' +
-                    '<span class="avatar">' + escapeHtml(initials(o.helper_name)) + '</span>' +
+                    avatarHtml(o.helper_name, o.helper_avatar) +
                     '<div class="grow"><strong>' + escapeHtml(o.helper_name) + '</strong>' +
                         '<p class="note">' + escapeHtml(o.message || "Happy to help!") + '</p></div>' +
                     '<a class="mini-btn" href="messages.html#o' + o.id + '">Chat</a>' +
@@ -1620,7 +1807,7 @@ if (communityApp) {
                     cardTitle(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
-                        '<span class="avatar">' + escapeHtml(initials(post.author_name)) + '</span>' +
+                        avatarHtml(post.author_name, post.author_avatar) +
                         '<a class="user-link" href="profile.html#' + post.author_id + '">' + escapeHtml(post.is_mine ? "You" : post.author_name) + '</a>' +
                         '<span>&middot;</span><span>' + escapeHtml(timeAgo(post.created_at)) + '</span>' +
                     '</div>' +
@@ -1641,7 +1828,7 @@ if (communityApp) {
                     '<h3>' + escapeHtml(post.title) + '</h3>' +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
-                        '<span class="avatar">' + escapeHtml(initials(post.author_name)) + '</span>' +
+                        avatarHtml(post.author_name, post.author_avatar) +
                         '<a class="user-link" href="profile.html#' + post.author_id + '">' + escapeHtml(post.is_mine ? "You" : post.author_name) + '</a>' +
                         '<span>&middot;</span><span>' + escapeHtml(timeAgo(post.created_at)) + '</span>' +
                     '</div>' +
@@ -1657,7 +1844,7 @@ if (communityApp) {
         const rows = joinRequests.map(function (person) {
             return (
                 '<div class="member-row">' +
-                    '<span class="avatar avatar-lg">' + escapeHtml(initials(person.name)) + '</span>' +
+                    avatarHtml(person.name, person.avatar, "avatar avatar-lg") +
                     '<div class="grow"><strong>' + escapeHtml(person.name) + '</strong><br>' +
                         '<span class="note">' + escapeHtml(person.email) + '</span></div>' +
                     '<button type="button" class="mini-btn primary" data-act="approve" data-uid="' + person.user_id + '">Approve</button>' +
@@ -1717,7 +1904,7 @@ if (communityApp) {
         return '<section class="member-list" aria-label="Members">' + members.map(function (m) {
             return (
                 '<div class="member-row">' +
-                    '<span class="avatar avatar-lg">' + escapeHtml(initials(m.name)) + '</span>' +
+                    avatarHtml(m.name, m.avatar, "avatar avatar-lg") +
                     '<div class="grow">' +
                         '<a class="user-link" href="profile.html#' + m.user_id + '"><strong>' +
                             escapeHtml(m.is_me ? m.name + " (you)" : m.name) + '</strong></a><br>' +
@@ -2153,15 +2340,6 @@ if (chatApp) {
 
     /* ----- small helpers ----- */
 
-    function initials(name) {
-        return name
-            .split(" ")
-            .map(function (part) { return part.charAt(0); })
-            .join("")
-            .slice(0, 2)
-            .toUpperCase();
-    }
-
     function findConversation(key) {
         return conversations.find(function (c) { return c.key === key; });
     }
@@ -2225,7 +2403,7 @@ if (chatApp) {
         const borrow = (results[0] || []).map(function (r) {
             return {
                 key: "r" + r.id, kind: "borrow", id: r.id,
-                name: r.other_name, about: r.post_title,
+                name: r.other_name, avatar: r.other_avatar, about: r.post_title,
                 status: r.status, owner: r.i_am_owner, terms: r.terms,
                 message: r.message, createdAt: r.created_at
             };
@@ -2234,7 +2412,7 @@ if (chatApp) {
         const offers = (results[1] || []).map(function (o) {
             return {
                 key: "o" + o.id, kind: "offer", id: o.id,
-                name: o.other_name, about: o.post_title,
+                name: o.other_name, avatar: o.other_avatar, about: o.post_title,
                 status: "offer", owner: o.i_am_asker, terms: null,
                 message: o.message, createdAt: o.created_at
             };
@@ -2291,7 +2469,7 @@ if (chatApp) {
         list.innerHTML = items.map(function (c) {
             return (
                 '<button type="button" class="conv' + (c.key === activeKey ? ' active' : '') + '" data-key="' + escapeHtml(c.key) + '">' +
-                    '<span class="avatar">' + escapeHtml(initials(c.name)) + '</span>' +
+                    avatarHtml(c.name, c.avatar) +
                     '<span class="conv-main">' +
                         '<span class="conv-top"><strong>' + escapeHtml(c.name) + '</strong>' +
                             '<span>' + escapeHtml(statusLabel(c)) + '</span></span>' +
@@ -2408,7 +2586,7 @@ if (chatApp) {
         threadEmpty.hidden = true;
         threadBody.hidden = false;
 
-        threadAvatar.textContent = initials(c.name);
+        setAvatarElement(threadAvatar, c.name, c.avatar);
         threadName.textContent = c.name;
         threadAbout.textContent = c.about;
 
@@ -2569,17 +2747,11 @@ if (profileApp) {
     let posts = [];         // their public posts: from GET /users/{id}/posts
     let editing = false;
     let notice = { text: "", type: "" };
+    // Photo chosen in the edit form but not saved yet:
+    // undefined = unchanged, a data URL = new photo, null = remove.
+    let pendingAvatar = undefined;
 
     /* ----- small helpers ----- */
-
-    function initials(name) {
-        return name
-            .split(" ")
-            .map(function (part) { return part.charAt(0); })
-            .join("")
-            .slice(0, 2)
-            .toUpperCase();
-    }
 
     function timeAgo(iso) {
         let text = String(iso);
@@ -2617,9 +2789,26 @@ if (profileApp) {
     }
 
     function editFormHtml(p) {
+        const shownAvatar = pendingAvatar !== undefined ? pendingAvatar : p.avatar;
         return (
             '<form class="inline-form" id="profileForm" novalidate>' +
                 '<h2>Edit your profile</h2>' +
+                '<div class="photo-edit">' +
+                    '<span id="pAvatarPreview">' +
+                        avatarHtml(p.name, shownAvatar, "c-logo c-logo-lg avatar-round") +
+                    '</span>' +
+                    '<div class="photo-edit-actions">' +
+                        '<button type="button" class="mini-btn" data-act="change-photo">' +
+                            (shownAvatar ? "Change photo" : "Add a photo") + '</button>' +
+                        (shownAvatar
+                            ? '<button type="button" class="mini-btn" data-act="remove-photo">Remove photo</button>'
+                            : '') +
+                        '<p class="note">Square-cropped and shrunk in your browser ' +
+                        'before upload, so any photo works.</p>' +
+                    '</div>' +
+                    '<input type="file" id="pAvatarFile" accept="image/*" hidden ' +
+                        'aria-label="Choose a profile picture">' +
+                '</div>' +
                 '<label for="pName">Name</label>' +
                 '<input id="pName" type="text" maxlength="100" value="' + escapeHtml(p.name) + '">' +
                 '<label for="pLocation">Where are you? (college, hostel, area)</label>' +
@@ -2687,7 +2876,7 @@ if (profileApp) {
             noticeHtml() +
 
             '<section class="profile-card">' +
-                '<span class="c-logo c-logo-lg avatar-round">' + escapeHtml(initials(p.name)) + '</span>' +
+                avatarHtml(p.name, p.avatar, "c-logo c-logo-lg avatar-round") +
                 '<div class="grow">' +
                     '<h1>' + escapeHtml(p.name) + (p.is_me ? '<span class="role-badge">You</span>' : '') + '</h1>' +
                     '<p class="c-meta">' + details.join(' &middot; ') + '</p>' +
@@ -2723,11 +2912,31 @@ if (profileApp) {
         renderIcons();
     }
 
+    // Re-draw the page (e.g. after choosing a photo) without losing
+    // what was typed into the edit form but not saved yet.
+    function renderKeepingEdits() {
+        const fields = ["pName", "pLocation", "pBio"];
+        const values = {};
+        fields.forEach(function (id) {
+            const el = document.getElementById(id);
+            if (el) { values[id] = el.value; }
+        });
+        render();
+        fields.forEach(function (id) {
+            const el = document.getElementById(id);
+            if (el && values[id] !== undefined) {
+                el.value = values[id];
+                el.dispatchEvent(new Event("input"));
+            }
+        });
+    }
+
     /* ----- talking to the backend ----- */
 
     async function start() {
 
         editing = false;
+        pendingAvatar = undefined;
         profileApp.innerHTML = '<p class="note">Loading profile...</p>';
 
         try {
@@ -2761,6 +2970,14 @@ if (profileApp) {
         const restore = setBusy(form.querySelector("button[type=submit]"), "Saving\u2026");
 
         try {
+            // Photo first: if the upload is rejected, nothing is saved
+            // and the form stays open with the reason showing.
+            if (pendingAvatar !== undefined) {
+                await api("/me/avatar", {
+                    method: "PUT",
+                    body: JSON.stringify({ avatar: pendingAvatar })
+                });
+            }
             const saved = await api("/me/profile", {
                 method: "PATCH",
                 body: JSON.stringify({
@@ -2773,12 +2990,13 @@ if (profileApp) {
             if (saved) {
                 profile = saved;
                 editing = false;
+                pendingAvatar = undefined;
                 say("Profile saved.", "success");
 
                 // update the name shown in the top-right menu straight away
                 const menuButton = document.getElementById("userMenuButton");
                 const menuName = document.getElementById("menuName");
-                if (menuButton) { menuButton.textContent = saved.name.charAt(0).toUpperCase(); }
+                if (menuButton) { setAvatarElement(menuButton, saved.name, saved.avatar); }
                 if (menuName) { menuName.textContent = saved.name; }
 
                 render();
@@ -2819,8 +3037,14 @@ if (profileApp) {
 
         const act = button.dataset.act;
 
-        if (act === "edit-profile") { editing = true; render(); document.getElementById("pName").focus(); }
-        if (act === "cancel-edit") { editing = false; render(); }
+        if (act === "edit-profile") { editing = true; pendingAvatar = undefined; render(); document.getElementById("pName").focus(); }
+        if (act === "cancel-edit") { editing = false; pendingAvatar = undefined; render(); }
+        if (act === "change-photo") { document.getElementById("pAvatarFile").click(); }
+        if (act === "remove-photo") {
+            pendingAvatar = null;
+            renderKeepingEdits();
+            say("Photo will be removed when you save.");
+        }
         if (act === "borrow") {
             const post = posts.find(function (p) { return p.id === Number(button.dataset.id); });
             if (post) { openItemDetail(post, button, true); }
@@ -2830,6 +3054,19 @@ if (profileApp) {
 
     makeCardsClickable(profileApp, function (id) {
         return posts.find(function (p) { return p.id === id; });
+    });
+
+    profileApp.addEventListener("change", async function (event) {
+        if (event.target.id !== "pAvatarFile") { return; }
+        const file = event.target.files && event.target.files[0];
+        if (!file) { return; }
+        try {
+            pendingAvatar = await fileToAvatarDataUrl(file);
+            renderKeepingEdits();
+            say("Photo ready. Save to apply it.");
+        } catch (error) {
+            toast(error.message, "error");
+        }
     });
 
     profileApp.addEventListener("submit", function (event) {

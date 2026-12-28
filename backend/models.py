@@ -127,5 +127,5 @@ class UserProfile(Base):
     user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
     bio = Column(Text)
     location = Column(String(100))
-    avatar = Column(Text)   # used later for the profile picture
+    avatar = Column(Text)   # profile picture: small data URL (upload) or https URL (Google)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

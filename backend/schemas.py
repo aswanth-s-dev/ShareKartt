@@ -11,12 +11,33 @@ class UserOut(BaseModel):
     id: int
     name: str
     email: EmailStr
+    # Profile picture: a small data URL (uploaded) or an https URL
+    # (from Google sign-in). Null means "show initials".
+    avatar: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+class GoogleAuthRequest(BaseModel):
+    # The ID token ("credential") Google Identity Services hands the
+    # browser after the user picks an account. The server verifies it
+    # with Google; the browser's copy of the claims is never trusted.
+    credential: str = Field(min_length=1, max_length=4096)
+
+class AuthConfigOut(BaseModel):
+    # Public by design (it identifies the app to Google, it is not a
+    # secret). Null = Google sign-in is not configured on this server,
+    # so the frontend hides the button.
+    google_client_id: Optional[str] = None
+
+class AvatarUpdate(BaseModel):
+    # A resized image as a data URL, or null to remove the photo.
+    # The length cap is a first gate; main.py checks the decoded size
+    # and the actual image bytes before storing anything.
+    avatar: Optional[str] = Field(default=None, max_length=250000)
 
 class Token(BaseModel):
     access_token: str
@@ -40,6 +61,7 @@ class PostOut(BaseModel):
     status: str
     created_at: datetime
     author_name: str
+    author_avatar: Optional[str] = None
     author_id: int = 0
     community_id: Optional[int] = None
     is_mine: bool = False        # did the logged-in user write this post?
@@ -93,6 +115,7 @@ class BorrowRequestOut(BaseModel):
     status: str
     message: Optional[str]
     other_name: str
+    other_avatar: Optional[str] = None
     i_am_owner: bool
     created_at: datetime
     # Tracking fields (null until that stage happens)
@@ -113,6 +136,7 @@ class HelpOfferOut(BaseModel):
     id: int
     post_id: int
     helper_name: str
+    helper_avatar: Optional[str] = None
     message: Optional[str]
     created_at: datetime
 
@@ -132,6 +156,7 @@ class OfferThreadOut(BaseModel):
     post_id: int
     post_title: str
     other_name: str
+    other_avatar: Optional[str] = None
     i_am_asker: bool
     message: Optional[str]
     created_at: datetime
@@ -145,6 +170,7 @@ class ProfileUpdate(BaseModel):
 class ProfileOut(BaseModel):
     id: int
     name: str
+    avatar: Optional[str] = None
     bio: Optional[str]
     location: Optional[str]
     member_since: datetime
@@ -157,6 +183,7 @@ class ProfileOut(BaseModel):
 class MemberOut(BaseModel):
     user_id: int
     name: str
+    avatar: Optional[str] = None
     role: str
     joined_at: datetime
     is_me: bool

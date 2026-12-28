@@ -7,8 +7,12 @@ from sqlalchemy.orm import Session, joinedload
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 import jwt
+import base64
+import binascii
 import json
 import logging
+import os
+import secrets
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -56,6 +60,14 @@ def ensure_tracking_columns():
 
 
 ensure_tracking_columns()
+
+# Google sign-in is optional: it stays dormant (button hidden, endpoint
+# returns 503) until GOOGLE_CLIENT_ID is set in the environment. The
+# client ID is public by design -- it identifies this app to Google and
+# is sent to every browser; it is not a secret. There is no client
+# secret in this flow: the browser gets an ID token from Google and the
+# server verifies its signature (see /auth/google below).
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID") or None
 
 app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
 
@@ -141,7 +153,7 @@ def _client_ip(request):
 
 
 async def auth_rate_limit(request, call_next):
-    if request.method == "POST" and request.url.path in ("/auth/login", "/auth/register"):
+    if request.method == "POST" and request.url.path in ("/auth/login", "/auth/register", "/auth/google"):
         now = time.monotonic()
         attempts = _auth_attempts[_client_ip(request)]
         # Drop attempts that have aged out of the window
@@ -232,6 +244,84 @@ def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"access_token": security.create_access_token(user.id), "token_type": "bearer"}
 
+@app.get("/auth/config", response_model=schemas.AuthConfigOut)
+def auth_config():
+    # The login/register pages ask this first and only load Google's
+    # sign-in button when a client ID comes back.
+    return {"google_client_id": GOOGLE_CLIENT_ID}
+
+
+def verify_google_credential(credential):
+    """Verify a Google ID token and return its claims.
+
+    The google-auth library checks the signature against Google's
+    published certificates, that the token was issued for THIS app
+    (audience == our client ID), the issuer, and the expiry. Anything
+    the browser claims about itself is ignored -- only this verified
+    result is trusted. Raises ValueError if the token is not genuine.
+    Kept as its own function so tests can substitute a fake.
+    """
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token as google_id_token
+
+    claims = google_id_token.verify_oauth2_token(
+        credential, google_requests.Request(), GOOGLE_CLIENT_ID)
+    if claims.get("iss") not in ("accounts.google.com",
+                                 "https://accounts.google.com"):
+        raise ValueError("Token was not issued by Google")
+    return claims
+
+
+@app.post("/auth/google", response_model=schemas.Token)
+def google_login(data: schemas.GoogleAuthRequest,
+                 db: Session = Depends(get_db)):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(
+            status_code=503,
+            detail="Google sign-in is not configured on this server")
+    try:
+        claims = verify_google_credential(data.credential)
+    except Exception:
+        # Bad signature, wrong audience, expired, malformed: one plain
+        # message, no detail an attacker could learn from.
+        raise HTTPException(status_code=401,
+                            detail="Google sign-in could not be verified")
+
+    email = (claims.get("email") or "").strip().lower()
+    if not email or claims.get("email_verified") is not True:
+        raise HTTPException(
+            status_code=401,
+            detail="Your Google account email is not verified")
+
+    user = db.query(models.User).filter(models.User.email == email).first()
+    if not user:
+        # First Google sign-in: create the account. password_hash is
+        # NOT NULL, so store the hash of a long random secret nobody
+        # knows -- the account simply has no usable password, and
+        # password login can never match it. (Linking choice: a
+        # verified Google email matching an existing account signs
+        # into that account, and its password keeps working too.)
+        user = models.User(
+            name=(claims.get("name") or email.split("@")[0])[:100],
+            email=email,
+            password_hash=security.hash_password(secrets.token_hex(32)),
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        # Seed the profile picture from Google, if there is one. It is
+        # an https URL on Google's servers; the user can replace or
+        # remove it any time from their profile page.
+        picture = claims.get("picture")
+        if picture and picture.startswith("https://"):
+            db.add(models.UserProfile(user_id=user.id, avatar=picture))
+            db.commit()
+
+    return {"access_token": security.create_access_token(user.id),
+            "token_type": "bearer"}
+
+
 bearer = HTTPBearer()
 
 def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
@@ -247,6 +337,95 @@ def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
         raise HTTPException(status_code=401, detail="User not found")
     return user
 
+# ---------------------------------------------------------
+# Profile pictures
+#
+# Uploaded photos are resized in the browser to 256x256 and stored
+# as a small data URL (typically 15-40 KB of text) in
+# user_profiles.avatar. Why not files? The free Render filesystem is
+# ephemeral -- anything written to disk vanishes on restart/redeploy.
+# A small data URL in Postgres survives, needs no extra service, and
+# is plenty at avatar size. The scale-up path is object storage
+# (S3/Cloudinary) with just the URL stored here -- which is also how
+# Google sign-in pictures arrive (an https URL from Google).
+# ---------------------------------------------------------
+
+# Decoded-size cap for an uploaded avatar. The browser sends ~15-40 KB
+# after resizing; 150 KB leaves generous headroom while stopping anyone
+# stuffing megabytes of text into the database through this endpoint.
+AVATAR_MAX_BYTES = 150 * 1024
+
+# First bytes of each allowed image type ("magic bytes"). Checking the
+# actual bytes -- not just the declared type -- stops a renamed
+# non-image (or a different image type) being stored and later served
+# back to browsers as a "photo".
+_AVATAR_MAGIC = {
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/webp": (b"RIFF",),   # + "WEBP" at offset 8, checked below
+}
+
+
+def validate_avatar_data_url(value):
+    """Return the data URL if it is a small real image, else raise 422.
+
+    Only data URLs are accepted here -- never an arbitrary https URL,
+    which would let someone point every viewer's browser at a server
+    they control (tracking / SSRF-flavoured abuse). Google picture
+    URLs enter through the verified Google sign-in path instead.
+    """
+    header, comma, payload = value.partition(",")
+    if not comma or not header.startswith("data:") \
+            or not header.endswith(";base64"):
+        raise HTTPException(
+            status_code=422,
+            detail="Profile picture must be an uploaded image")
+    media_type = header[len("data:"):-len(";base64")]
+    if media_type not in _AVATAR_MAGIC:
+        raise HTTPException(
+            status_code=422,
+            detail="Profile picture must be a JPEG, PNG or WebP image")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422,
+                            detail="Profile picture data is not valid")
+    if len(raw) > AVATAR_MAX_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail="Profile picture is too large (max 150 KB after resizing)")
+    if not any(raw.startswith(magic) for magic in _AVATAR_MAGIC[media_type]):
+        raise HTTPException(
+            status_code=422,
+            detail="Profile picture bytes do not match its image type")
+    if media_type == "image/webp" and raw[8:12] != b"WEBP":
+        raise HTTPException(
+            status_code=422,
+            detail="Profile picture bytes do not match its image type")
+    return value
+
+
+def avatar_for(db, user_id):
+    """One user's avatar (data URL / https URL / None)."""
+    profile = db.get(models.UserProfile, user_id)
+    return profile.avatar if profile else None
+
+
+def avatars_for(db, user_ids):
+    """Avatars for many users in ONE query: {user_id: avatar}.
+
+    List endpoints use this so showing a photo next to every post,
+    member or conversation does not become one query per row (N+1).
+    """
+    ids = {uid for uid in user_ids if uid is not None}
+    if not ids:
+        return {}
+    rows = (db.query(models.UserProfile.user_id, models.UserProfile.avatar)
+              .filter(models.UserProfile.user_id.in_(ids))
+              .all())
+    return {user_id: avatar for user_id, avatar in rows}
+
+
 def post_to_dict(p, viewer=None, db=None, facts=None):
     data = {
         "id": p.id,
@@ -258,6 +437,7 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
         "status": p.status,
         "created_at": p.created_at,
         "author_name": p.author.name,
+        "author_avatar": None,   # filled below / by posts_to_dict
         "author_id": p.author_id,
         "community_id": p.community_id,
         "is_mine": False,
@@ -272,20 +452,23 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
     # into 50 x 2 extra queries (the "N+1 query" problem).
     if facts is not None:
         data.update(facts)
-    elif viewer is not None and db is not None:
-        data["is_mine"] = p.author_id == viewer.id
-        if p.kind == "request":
-            data["offer_count"] = db.query(models.HelpOffer).filter(
-                models.HelpOffer.post_id == p.id).count()
-            data["i_offered"] = db.query(models.HelpOffer).filter(
-                models.HelpOffer.post_id == p.id,
-                models.HelpOffer.helper_id == viewer.id).first() is not None
-        else:
-            data["i_requested"] = db.query(models.BorrowRequest).filter(
-                models.BorrowRequest.post_id == p.id,
-                models.BorrowRequest.requester_id == viewer.id,
-                models.BorrowRequest.status.in_(["pending", "approved", "active"]),
-            ).first() is not None
+    elif db is not None:
+        # Single post: one extra lookup for the author's photo.
+        data["author_avatar"] = avatar_for(db, p.author_id)
+        if viewer is not None:
+            data["is_mine"] = p.author_id == viewer.id
+            if p.kind == "request":
+                data["offer_count"] = db.query(models.HelpOffer).filter(
+                    models.HelpOffer.post_id == p.id).count()
+                data["i_offered"] = db.query(models.HelpOffer).filter(
+                    models.HelpOffer.post_id == p.id,
+                    models.HelpOffer.helper_id == viewer.id).first() is not None
+            else:
+                data["i_requested"] = db.query(models.BorrowRequest).filter(
+                    models.BorrowRequest.post_id == p.id,
+                    models.BorrowRequest.requester_id == viewer.id,
+                    models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+                ).first() is not None
     return data
 
 
@@ -330,8 +513,12 @@ def posts_to_dict(posts, viewer, db):
             ).all()
         }
 
+    # Author photos for the whole page in one more grouped query.
+    author_avatars = avatars_for(db, [p.author_id for p in posts])
+
     return [
         post_to_dict(p, facts={
+            "author_avatar": author_avatars.get(p.author_id),
             "is_mine": p.author_id == viewer.id,
             "offer_count": offer_counts.get(p.id, 0),
             "i_offered": p.id in i_offered_ids,
@@ -387,8 +574,14 @@ def list_posts(terms: str | None = None,
     return posts_to_dict(posts, current_user, db)
 
 @app.get("/me", response_model=schemas.UserOut)
-def me(current_user: models.User = Depends(get_current_user)):
-    return current_user
+def me(current_user: models.User = Depends(get_current_user),
+       db: Session = Depends(get_db)):
+    return {
+        "id": current_user.id,
+        "name": current_user.name,
+        "email": current_user.email,
+        "avatar": avatar_for(db, current_user.id),
+    }
 
 def community_to_dict(c, member_count, my_status, my_role):
     return {
@@ -540,12 +733,16 @@ def list_join_requests(community_id: int,
                        db: Session = Depends(get_db),
                        current_user: models.User = Depends(get_current_user)):
     require_admin(db, current_user, community_id)
-    rows = (db.query(models.CommunityMember, models.User)
+    rows = (db.query(models.CommunityMember, models.User, models.UserProfile)
               .join(models.User, models.User.id == models.CommunityMember.user_id)
+              .outerjoin(models.UserProfile,
+                         models.UserProfile.user_id == models.User.id)
               .filter(models.CommunityMember.community_id == community_id,
                       models.CommunityMember.status == "pending")
               .all())
-    return [{"user_id": u.id, "name": u.name, "email": u.email} for m, u in rows]
+    return [{"user_id": u.id, "name": u.name, "email": u.email,
+             "avatar": prof.avatar if prof else None}
+            for m, u, prof in rows]
 
 
 @app.patch("/communities/{community_id}/requests/{user_id}")
@@ -637,7 +834,7 @@ TRANSITIONS = {
 DEFAULT_DURATION_DAYS = 7
 
 
-def request_to_dict(r, viewer):
+def request_to_dict(r, viewer, other_avatar=None):
     i_am_owner = r.post.author_id == viewer.id
     other = r.requester if i_am_owner else r.post.author
     # Overdue is derived, not stored: an item that is out (active) and
@@ -659,6 +856,7 @@ def request_to_dict(r, viewer):
         "status": r.status,
         "message": r.message,
         "other_name": other.name,
+        "other_avatar": other_avatar,
         "i_am_owner": i_am_owner,
         "created_at": r.created_at,
         # Tracking fields for the timeline (null until that stage happens)
@@ -715,7 +913,8 @@ def request_item(post_id: int,
     db.add(req)
     db.commit()
     db.refresh(req)
-    return request_to_dict(req, current_user)
+    return request_to_dict(req, current_user,
+                           avatar_for(db, post.author_id))
 
 
 @app.get("/me/requests", response_model=list[schemas.BorrowRequestOut])
@@ -737,7 +936,16 @@ def my_requests(limit: int = Query(100, ge=1, le=200),
                         models.BorrowRequest.id.desc())
               .limit(limit).offset(offset)
               .all())
-    return [request_to_dict(r, current_user) for r in rows]
+    # Photos of the other person in each conversation, one query total.
+    other_ids = [
+        r.requester_id if r.post.author_id == current_user.id else r.post.author_id
+        for r in rows
+    ]
+    other_avatars = avatars_for(db, other_ids)
+    return [
+        request_to_dict(r, current_user, other_avatars.get(other_id))
+        for r, other_id in zip(rows, other_ids)
+    ]
 
 
 @app.patch("/requests/{request_id}", response_model=schemas.BorrowRequestOut)
@@ -804,18 +1012,20 @@ def act_on_request(request_id: int,
     update_post_status(req, post)
     db.commit()
     db.refresh(req)
-    return request_to_dict(req, current_user)
+    other_id = req.requester_id if is_owner else post.author_id
+    return request_to_dict(req, current_user, avatar_for(db, other_id))
 
 
 # ---------------------------------------------------------
 # Offer help on a request post
 # ---------------------------------------------------------
 
-def offer_to_dict(o):
+def offer_to_dict(o, helper_avatar=None):
     return {
         "id": o.id,
         "post_id": o.post_id,
         "helper_name": o.helper.name,
+        "helper_avatar": helper_avatar,
         "message": o.message,
         "created_at": o.created_at,
     }
@@ -848,7 +1058,7 @@ def offer_help(post_id: int,
     db.add(offer)
     db.commit()
     db.refresh(offer)
-    return offer_to_dict(offer)
+    return offer_to_dict(offer, avatar_for(db, current_user.id))
 
 
 @app.get("/posts/{post_id}/offers", response_model=list[schemas.HelpOfferOut])
@@ -866,7 +1076,8 @@ def list_offers(post_id: int,
                 .filter(models.HelpOffer.post_id == post.id)
                 .order_by(models.HelpOffer.created_at.desc())
                 .all())
-    return [offer_to_dict(o) for o in offers]
+    helper_avatars = avatars_for(db, [o.helper_id for o in offers])
+    return [offer_to_dict(o, helper_avatars.get(o.helper_id)) for o in offers]
 
 
 # ---------------------------------------------------------
@@ -978,7 +1189,7 @@ def send_message(request_id: int,
 # Chats about help offers (one conversation per offer)
 # ---------------------------------------------------------
 
-def offer_thread_to_dict(o, viewer):
+def offer_thread_to_dict(o, viewer, other_avatar=None):
     i_am_asker = o.post.author_id == viewer.id
     other = o.helper if i_am_asker else o.post.author
     return {
@@ -986,6 +1197,7 @@ def offer_thread_to_dict(o, viewer):
         "post_id": o.post_id,
         "post_title": o.post.title,
         "other_name": other.name,
+        "other_avatar": other_avatar,
         "i_am_asker": i_am_asker,
         "message": o.message,
         "created_at": o.created_at,
@@ -1015,7 +1227,15 @@ def my_offers(limit: int = Query(100, ge=1, le=200),
                         models.HelpOffer.id.desc())
               .limit(limit).offset(offset)
               .all())
-    return [offer_thread_to_dict(o, current_user) for o in rows]
+    other_ids = [
+        o.helper_id if o.post.author_id == current_user.id else o.post.author_id
+        for o in rows
+    ]
+    other_avatars = avatars_for(db, other_ids)
+    return [
+        offer_thread_to_dict(o, current_user, other_avatars.get(other_id))
+        for o, other_id in zip(rows, other_ids)
+    ]
 
 
 @app.get("/offers/{offer_id}/messages", response_model=list[schemas.MessageOut])
@@ -1078,6 +1298,7 @@ def profile_to_dict(user, viewer, db):
     return {
         "id": user.id,
         "name": user.name,
+        "avatar": profile.avatar if profile else None,
         "bio": profile.bio if profile else None,
         "location": profile.location if profile else None,
         "member_since": user.created_at,
@@ -1122,6 +1343,31 @@ def update_profile(data: schemas.ProfileUpdate,
     return profile_to_dict(current_user, current_user, db)
 
 
+@app.put("/me/avatar")
+def update_avatar(data: schemas.AvatarUpdate,
+                  db: Session = Depends(get_db),
+                  current_user: models.User = Depends(get_current_user)):
+    """Set or remove your own profile picture.
+
+    The browser resizes the photo to 256x256 and sends it as a data
+    URL; validate_avatar_data_url() re-checks type, size and actual
+    image bytes here, because anything the browser sends can be faked.
+    Sending {"avatar": null} removes the photo (initials come back).
+    There is no user_id in the URL on purpose: you can only ever
+    change your own picture.
+    """
+    avatar = (validate_avatar_data_url(data.avatar)
+              if data.avatar is not None else None)
+
+    profile = db.get(models.UserProfile, current_user.id)
+    if not profile:
+        profile = models.UserProfile(user_id=current_user.id)
+        db.add(profile)
+    profile.avatar = avatar
+    db.commit()
+    return {"avatar": avatar}
+
+
 @app.get("/users/{user_id}/posts", response_model=list[schemas.PostOut])
 def user_posts(user_id: int,
                limit: int = Query(50, ge=1, le=100),
@@ -1144,8 +1390,10 @@ def list_members(community_id: int,
                  db: Session = Depends(get_db),
                  current_user: models.User = Depends(get_current_user)):
     require_active_member(db, current_user, community_id)
-    rows = (db.query(models.CommunityMember, models.User)
+    rows = (db.query(models.CommunityMember, models.User, models.UserProfile)
               .join(models.User, models.User.id == models.CommunityMember.user_id)
+              .outerjoin(models.UserProfile,
+                         models.UserProfile.user_id == models.User.id)
               .filter(models.CommunityMember.community_id == community_id,
                       models.CommunityMember.status == "active")
               .order_by(models.CommunityMember.role, models.User.name)
@@ -1153,7 +1401,8 @@ def list_members(community_id: int,
     return [{
         "user_id": u.id,
         "name": u.name,
+        "avatar": prof.avatar if prof else None,
         "role": m.role,
         "joined_at": m.joined_at,
         "is_me": u.id == current_user.id,
-    } for m, u in rows]
+    } for m, u, prof in rows]

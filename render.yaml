@@ -36,3 +36,8 @@ services:
       # without it (see backend/security.py).
       - key: SECRET_KEY
         sync: false
+      # Optional Google sign-in client ID (public by design, no secret
+      # needed). Leave unset to keep the Google button hidden.
+      # Setup steps: README.md, "Google sign-in".
+      - key: GOOGLE_CLIENT_ID
+        sync: false

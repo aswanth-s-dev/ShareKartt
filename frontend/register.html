@@ -15,7 +15,7 @@
     <script src="https://unpkg.com/lucide@1.96.0/dist/umd/lucide.min.js" integrity="sha384-pCpzBAhbUvzob+JhWwO2IDuVvjbxosYZPe/7lSsOKZkaFA1ZrCfu4oSgZrj69AXt" crossorigin="anonymous" defer></script>
 
     <!-- JavaScript -->
-    <script src="js/script.js?v=20261228-guidelines" defer></script>
+    <script src="js/script.js?v=20261228-avatar-google" defer></script>
 </head>
 
 <body>
@@ -119,6 +119,14 @@
                 <p id="formMessage" class="form-message" aria-live="polite"></p>
 
             </form>
+
+            <!-- Google sign-in: hidden unless the server has it configured.
+                 script.js asks /auth/config and only then loads Google's
+                 button into #googleButton. -->
+            <div id="googleSignIn" hidden>
+                <div class="auth-divider"><span>or</span></div>
+                <div id="googleButton"></div>
+            </div>
 
             <!-- Login Link -->
             <div class="register-link">

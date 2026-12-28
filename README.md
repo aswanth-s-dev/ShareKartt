@@ -77,8 +77,58 @@ See `backend/.env.example`. **Never commit real values.**
 | -------------- | -------------------------------------------------------------------------- |
 | `DATABASE_URL` | PostgreSQL connection string from Neon, or `sqlite:///./sharekart.db` locally |
 | `SECRET_KEY`   | Signs login tokens (JWTs). Generate: `python -c "import secrets; print(secrets.token_hex(32))"`. Changing it logs everyone out |
+| `GOOGLE_CLIENT_ID` | Optional. Enables "Continue with Google" (see below). Public by design, not a secret; unset = feature off |
 
-The API fails fast at startup with a clear message if either is missing.
+The API fails fast at startup with a clear message if `DATABASE_URL` or
+`SECRET_KEY` is missing. `GOOGLE_CLIENT_ID` is the only optional one.
+
+## Profile pictures
+
+Users can upload a profile picture from Edit profile. The browser
+centre-crops and shrinks it to 256×256 JPEG (typically 15–40 KB) before
+uploading, and the API re-validates the type, size (max 150 KB decoded)
+and actual image bytes before storing it as a data URL in
+`user_profiles.avatar`. Why not files on disk? The free Render
+filesystem is ephemeral — uploads would vanish on every restart. A small
+data URL in PostgreSQL survives and needs no extra service. The
+scale-up path is object storage (S3/Cloudinary) with only the URL kept
+in the same column — which is exactly how Google sign-in pictures are
+stored (an `https://` URL from Google). The upload endpoint accepts
+data URLs only, never arbitrary URLs.
+
+## Google sign-in
+
+Optional and dormant until configured: without `GOOGLE_CLIENT_ID` the
+login/register pages show no Google button and `POST /auth/google`
+returns 503. To switch it on:
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) and
+   create a project (any name, e.g. "ShareKart").
+2. **APIs & Services → OAuth consent screen**: choose **External**, fill
+   in the app name and your email, save. (While the app is in "Testing"
+   mode only listed test users can sign in; publish it when ready —
+   basic profile/email scopes need no Google verification review.)
+3. **APIs & Services → Credentials → Create credentials → OAuth client
+   ID**, application type **Web application**.
+4. Under **Authorized JavaScript origins** add both:
+   - `https://sharekart.onrender.com`
+   - `http://localhost:5500` (for local development)
+5. No redirect URI is needed — this uses the Google Identity Services
+   button flow, not a redirect flow.
+6. Copy the **Client ID** and set it as `GOOGLE_CLIENT_ID` in the
+   Render dashboard for the `sharekart-api` service (Environment tab),
+   then redeploy/restart the API. Locally, put it in `backend/.env`.
+
+The Client ID is public by design — it identifies the app to Google and
+is sent to every browser. There is **no client secret** in this flow;
+never create or share one for ShareKart. How it works: Google's button
+gives the browser an ID token, the browser sends it to
+`POST /auth/google`, and the server verifies the signature, audience
+(our client ID), issuer and expiry with the `google-auth` library
+before trusting the verified email. A verified email matching an
+existing account signs into that account (password login keeps
+working); a new email creates an account with no usable password and
+the Google profile picture as its avatar.
 
 ## Tests
 
@@ -149,7 +199,8 @@ Each stage stamps a timestamp used by the tracking page timeline:
 
 ## Main API endpoints
 
-Auth: `POST /auth/register`, `POST /auth/login`, `GET /me`
+Auth: `POST /auth/register`, `POST /auth/login`, `GET /auth/config`,
+`POST /auth/google` (503 until configured), `GET /me`
 (all other endpoints need the Bearer token).
 
 | Area        | Endpoints |
@@ -160,7 +211,7 @@ Auth: `POST /auth/register`, `POST /auth/login`, `GET /me`
 | Requests    | `POST /posts/{id}/requests`, `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel", "duration_days": 7}` |
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
 | Chat        | `GET/POST /requests/{id}/messages`, `GET/POST /offers/{id}/messages` |
-| Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `GET /users/{id}/posts` |
+| Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `PUT /me/avatar`, `GET /users/{id}/posts` |
 
 Full interactive documentation is at `/docs` on the running API.
 
@@ -185,8 +236,10 @@ intentionally skipped. Knowing *why* matters more than ticking boxes:
   a 60-minute token in `localStorage`, with all user text HTML-escaped
   in the frontend to prevent XSS token theft. Moving to cookies is
   future work if the two are ever served from one domain.
-- **Image lazy-loading / WebP** — the app has no images or uploads yet.
-  If item photos are added, this becomes relevant immediately.
+- **Image lazy-loading / WebP** — profile pictures exist now (resized
+  and compressed in the browser before upload, `loading="lazy"` on
+  avatar images), but there are still no item photos. If those are
+  added, proper object storage and WebP become relevant immediately.
 - **Automated backups and rollbacks** — these are platform features
   (Neon point-in-time restore on paid plans; Render deploy history).
   Manual rollback today: in Render, open the service's Events/Deploys
