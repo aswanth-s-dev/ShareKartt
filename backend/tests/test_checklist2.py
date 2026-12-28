@@ -234,6 +234,7 @@ def test_google_login_sets_cookie(client, monkeypatch):
         "email": "googler@example.com",
         "email_verified": True,
         "name": "Googler",
+        "sub": "google-sub-googler",
     })
     client.cookies.clear()
     response = client.post("/auth/google", json={"credential": "fake"})

@@ -84,7 +84,9 @@ class BorrowRequest(Base):
     returned_at = Column(DateTime(timezone=True))     # lend/rent: item came back
     completed_at = Column(DateTime(timezone=True))    # giveaway: handover finished it
     duration_days = Column(Integer)                   # lend/rent period agreed at approval
-    total_price = Column(Numeric(10, 2))              # rent only: price x days, frozen at approval
+    total_price = Column(Numeric(12, 2))              # rent only: price x days, frozen at approval
+    # (12 digits, not 10: max price 99,999,999.99 x 90 days needs them,
+    # and Numeric(10,2) overflowed on Postgres at approval time)
 
     post = relationship("Post")
     requester = relationship("User")

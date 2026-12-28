@@ -179,9 +179,13 @@ gives the browser an ID token, the browser sends it to
 `POST /auth/google`, and the server verifies the signature, audience
 (our client ID), issuer and expiry with the `google-auth` library
 before trusting the verified email. A verified email matching an
-existing account signs into that account (password login keeps
-working); a new email creates an account with no usable password and
-the Google profile picture as its avatar.
+existing account signs into that account; on that first link the old
+password is invalidated and Google's subject id (`google_sub`) is
+recorded, because registration does not verify email and the password
+may belong to someone who pre-registered the address. From then on
+Google sign-in is the way into that account. A new email creates an
+account with no usable password and the Google profile picture as
+its avatar.
 
 ## Tests
 
@@ -210,15 +214,17 @@ Two Render services, described in `render.yaml`:
   documents them. Don't apply it as a fresh Blueprint while they exist,
   or Render creates duplicates.
 - **Database changes:** `create_all()` creates missing tables but never
-  alters existing ones. `ensure_tracking_columns()` and
-  `ensure_post_image_columns()` in `main.py` run at startup and add
-  newer columns (`borrow_requests` tracking fields, `posts` image
-  fields) with `ADD COLUMN IF NOT EXISTS` (PostgreSQL only, safe to
-  re-run, no data loss). Future schema changes should follow the same
-  pattern or move to Alembic.
-- **Frontend caching:** pages load `js/script.js?v=<version>`. Bump that
-  version string on every page whenever `script.js` changes, or browsers
-  may keep serving the old file.
+  alters existing ones. The `ensure_*` helpers in `main.py` run at
+  startup and add newer columns (`borrow_requests` tracking fields,
+  `posts` image fields, `users.google_sub`) with
+  `ADD COLUMN IF NOT EXISTS`, and widen `total_price` to
+  `NUMERIC(12, 2)` once (PostgreSQL only, safe to re-run, no data
+  loss). Future schema changes should follow the same pattern or move
+  to Alembic.
+- **Frontend caching:** pages load `js/script.js?v=<version>` and
+  versioned CSS the same way. Bump that version string on every page
+  whenever `script.js` or a stylesheet changes, or browsers may keep
+  serving the old file.
 
 ## Tracking state machine
 

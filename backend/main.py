@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
+from fastapi import FastAPI, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
+from typing import Annotated
 from datetime import datetime, timedelta, timezone
 
 import models
@@ -83,9 +84,35 @@ def ensure_user_google_columns():
     })
 
 
+def ensure_total_price_precision():
+    """Widen borrow_requests.total_price to NUMERIC(12, 2) once.
+
+    It started as NUMERIC(10, 2), but a rental total is price x days:
+    the maximum price (99,999,999.99) over even 2 days overflows 10
+    digits, so approving such a rental 500'd on Postgres (SQLite,
+    used in tests, ignores precision and hid this). Checked via
+    information_schema so the ALTER runs only when actually needed,
+    not on every startup.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        precision = conn.execute(text(
+            "SELECT numeric_precision FROM information_schema.columns "
+            "WHERE table_name = 'borrow_requests' "
+            "AND column_name = 'total_price'"
+        )).scalar()
+        if precision is not None and precision < 12:
+            conn.execute(text(
+                "ALTER TABLE borrow_requests "
+                "ALTER COLUMN total_price TYPE NUMERIC(12, 2)"
+            ))
+
+
 ensure_tracking_columns()
 ensure_post_image_columns()
 ensure_user_google_columns()
+ensure_total_price_precision()
 
 # Google sign-in is optional: it stays dormant (button hidden, endpoint
 # returns 503) until GOOGLE_CLIENT_ID is set in the environment. The
@@ -96,6 +123,11 @@ ensure_user_google_columns()
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID") or None
 
 app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
+
+# Database ids are 32-bit integers. Without an upper bound, a path
+# like /posts/99999999999999999999/image reaches the database driver,
+# which overflows and turns a simple "not found" into a 500.
+IdParam = Annotated[int, Path(ge=1, le=2147483647)]
 
 
 # ---------------------------------------------------------
@@ -115,12 +147,53 @@ app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
 MAX_BODY_BYTES = 1024 * 1024
 
 
-async def body_size_limit(request, call_next):
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
-        return JSONResponse(status_code=413,
-                            content={"detail": "Request body too large"})
-    return await call_next(request)
+class BodySizeLimitMiddleware:
+    """Reject request bodies over MAX_BODY_BYTES, counted for real.
+
+    Checking only the Content-Length header (the first version) was
+    bypassable: a chunked body carries no length header, so a
+    multi-megabyte JSON body was parsed in full. This pure-ASGI
+    middleware buffers the body up to the cap, rejects past it, and
+    replays the buffered bytes to the app. Buffering is bounded by
+    the cap itself, so memory stays flat however much is sent.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") not in (
+                "POST", "PATCH", "PUT", "DELETE"):
+            await self.app(scope, receive, send)
+            return
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            body += message.get("body", b"")
+            if len(body) > MAX_BODY_BYTES:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body too large"})
+                await response(scope, receive, send)
+                return
+            if not message.get("more_body"):
+                break
+
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body,
+                        "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 # Validation errors must not echo the submitted input back: FastAPI's
@@ -229,7 +302,7 @@ class CompressionMiddleware:
 
 
 app.add_middleware(CompressionMiddleware, minimum_size=500)
-app.add_middleware(BaseHTTPMiddleware, dispatch=body_size_limit)
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 async def security_headers(request, call_next):
@@ -661,8 +734,14 @@ def google_login(data: schemas.GoogleAuthRequest, request: Request,
             detail="Your Google account email is not verified")
 
     google_sub = claims.get("sub")
+    if not google_sub:
+        # Every genuine Google ID token carries a subject id. Without
+        # one there is nothing stable to bind the account to, and the
+        # different-account check below could be skipped entirely.
+        raise HTTPException(status_code=401,
+                            detail="Google sign-in could not be verified")
     user = db.query(models.User).filter(models.User.email == email).first()
-    if user and user.google_sub and google_sub and user.google_sub != google_sub:
+    if user and user.google_sub and user.google_sub != google_sub:
         # This email was linked to a different Google account before;
         # an email reassignment must not inherit the account.
         raise HTTPException(status_code=401,
@@ -701,6 +780,19 @@ def google_login(data: schemas.GoogleAuthRequest, request: Request,
             if not user:
                 raise HTTPException(status_code=409,
                                     detail="Account already exists; try again")
+            # A registration for this email raced the Google create
+            # and won. Apply the same first-link rule as above: the
+            # password may be a squatter's, so invalidate it and bind
+            # the Google subject instead of signing into it as-is.
+            if user.google_sub and user.google_sub != google_sub:
+                raise HTTPException(
+                    status_code=401,
+                    detail="This account is linked to a different Google account")
+            if not user.google_sub:
+                user.google_sub = google_sub
+                user.password_hash = security.hash_password(
+                    secrets.token_hex(32))
+                db.commit()
         db.refresh(user)
 
         # Seed the profile picture from Google, if there is one. It is
@@ -1008,7 +1100,7 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
                # clients see exactly what they saw before. The bounds
                # stop anyone asking for limit=1000000 in one request.
                limit: int = Query(50, ge=1, le=100),
-               offset: int = Query(0, ge=0),
+               offset: int = Query(0, ge=0, le=100000),
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
     # First page of the feed is the hot read; serve repeats from
@@ -1043,7 +1135,7 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
 
 
 @app.get("/posts/{post_id}/image", response_model=schemas.PostImageOut)
-def post_image(post_id: int,
+def post_image(post_id: IdParam,
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
     """Full-size item photo, fetched only when the detail sheet opens.
@@ -1123,14 +1215,15 @@ def create_community(data: schemas.CommunityCreate,
 @app.get("/communities", response_model=list[schemas.CommunityOut])
 def list_communities(q: str | None = Query(None, max_length=100),
                      mine: bool = False,
+                     discover: bool = False,
                      limit: int = Query(50, ge=1, le=100),
-                     offset: int = Query(0, ge=0),
+                     offset: int = Query(0, ge=0, le=100000),
                      db: Session = Depends(get_db),
                      current_user: models.User = Depends(get_current_user)):
     # Cached like the feed; key includes the viewer because
     # my_status/my_role are viewer-specific.
     cache_key = (f"communities:{current_user.id}:{(q or '').lower()}:"
-                 f"{int(mine)}:{limit}:{offset}")
+                 f"{int(mine)}:{int(discover)}:{limit}:{offset}")
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -1144,6 +1237,14 @@ def list_communities(q: str | None = Query(None, max_length=100),
                             == models.Community.id)
                       .filter(models.CommunityMember.user_id == current_user.id,
                               models.CommunityMember.status == "active"))
+    if discover:
+        # Communities the viewer is NOT an active member of, filtered
+        # in SQL before pagination (the frontend used to filter page
+        # 1 client-side, hiding everything beyond it).
+        member_of = (db.query(models.CommunityMember.community_id)
+                       .filter(models.CommunityMember.user_id == current_user.id,
+                               models.CommunityMember.status == "active"))
+        query = query.filter(~models.Community.id.in_(member_of))
     if q:
         query = query.filter(models.Community.name.ilike(like_pattern(q), escape="\\"))
     communities = (query.order_by(models.Community.name)
@@ -1215,7 +1316,7 @@ def require_admin(db, user, community_id):
 # ---------------------------------------------------------
 
 @app.post("/communities/{community_id}/join")
-def join_community(community_id: int,
+def join_community(community_id: IdParam,
                    db: Session = Depends(get_db),
                    current_user: models.User = Depends(get_current_user)):
     community = db.get(models.Community, community_id)
@@ -1243,7 +1344,9 @@ def join_community(community_id: int,
 # ---------------------------------------------------------
 
 @app.get("/communities/{community_id}/requests")
-def list_join_requests(community_id: int,
+def list_join_requests(community_id: IdParam,
+                       limit: int = Query(200, ge=1, le=500),
+                       offset: int = Query(0, ge=0, le=100000),
                        db: Session = Depends(get_db),
                        current_user: models.User = Depends(get_current_user)):
     require_admin(db, current_user, community_id)
@@ -1253,6 +1356,9 @@ def list_join_requests(community_id: int,
                          models.UserProfile.user_id == models.User.id)
               .filter(models.CommunityMember.community_id == community_id,
                       models.CommunityMember.status == "pending")
+              .order_by(models.CommunityMember.joined_at,
+                        models.CommunityMember.id)
+              .limit(limit).offset(offset)
               .all())
     return [{"user_id": u.id, "name": u.name, "email": u.email,
              "avatar": prof.avatar if prof else None}
@@ -1260,7 +1366,7 @@ def list_join_requests(community_id: int,
 
 
 @app.patch("/communities/{community_id}/requests/{user_id}")
-def decide_join_request(community_id: int, user_id: int,
+def decide_join_request(community_id: IdParam, user_id: IdParam,
                         data: schemas.RequestDecision,
                         db: Session = Depends(get_db),
                         current_user: models.User = Depends(get_current_user)):
@@ -1283,7 +1389,7 @@ def decide_join_request(community_id: int, user_id: int,
 # ---------------------------------------------------------
 
 @app.post("/communities/{community_id}/posts", response_model=schemas.PostOut, status_code=201)
-def create_community_post(community_id: int,
+def create_community_post(community_id: IdParam,
                           data: schemas.CommunityPostCreate,
                           db: Session = Depends(get_db),
                           current_user: models.User = Depends(get_current_user)):
@@ -1315,10 +1421,10 @@ def create_community_post(community_id: int,
 
 
 @app.get("/communities/{community_id}/posts", response_model=list[schemas.PostOut])
-def list_community_posts(community_id: int,
+def list_community_posts(community_id: IdParam,
                          kind: str | None = Query(None, pattern="^(offer|request)$"),
                          limit: int = Query(50, ge=1, le=100),
-                         offset: int = Query(0, ge=0),
+                         offset: int = Query(0, ge=0, le=100000),
                          db: Session = Depends(get_db),
                          current_user: models.User = Depends(get_current_user)):
     require_active_member(db, current_user, community_id)
@@ -1355,7 +1461,29 @@ TRANSITIONS = {
 DEFAULT_DURATION_DAYS = 7
 
 
-def request_to_dict(r, viewer, other_avatar=None):
+def latest_messages(db, model, fk, ids, viewer_id):
+    """Latest chat message per conversation: {fk: (body, at, mine)}.
+
+    One grouped query for the max message id per conversation, one
+    fetch for those rows -- the conversation list can then preview
+    and sort by real chat activity instead of the opening message.
+    """
+    if not ids:
+        return {}
+    latest_ids = (db.query(func.max(model.id))
+                    .filter(fk.in_(ids))
+                    .group_by(fk)
+                    .all())
+    rows = (db.query(model)
+              .filter(model.id.in_([row[0] for row in latest_ids]))
+              .all())
+    return {
+        getattr(m, fk.key): (m.body, m.created_at, m.sender_id == viewer_id)
+        for m in rows
+    }
+
+
+def request_to_dict(r, viewer, other_avatar=None, last_message=None):
     i_am_owner = r.post.author_id == viewer.id
     other = r.requester if i_am_owner else r.post.author
     # Overdue is derived, not stored: an item that is out (active) and
@@ -1390,6 +1518,9 @@ def request_to_dict(r, viewer, other_avatar=None):
         "duration_days": r.duration_days,
         "total_price": float(r.total_price) if r.total_price is not None else None,
         "is_overdue": is_overdue,
+        "last_message": last_message[0] if last_message else None,
+        "last_message_at": last_message[1] if last_message else None,
+        "last_message_mine": last_message[2] if last_message else False,
     }
 
 
@@ -1415,7 +1546,7 @@ def update_post_status(req, post, previous_status=None):
 
 
 @app.post("/posts/{post_id}/requests", response_model=schemas.BorrowRequestOut, status_code=201)
-def request_item(post_id: int,
+def request_item(post_id: IdParam,
                  data: schemas.BorrowRequestCreate,
                  db: Session = Depends(get_db),
                  current_user: models.User = Depends(get_current_user)):
@@ -1448,7 +1579,7 @@ def request_item(post_id: int,
 
 @app.get("/me/requests", response_model=list[schemas.BorrowRequestOut])
 def my_requests(limit: int = Query(100, ge=1, le=200),
-                offset: int = Query(0, ge=0),
+                offset: int = Query(0, ge=0, le=100000),
                 db: Session = Depends(get_db),
                 current_user: models.User = Depends(get_current_user)):
     # joinedload fetches each request's post, the post's author and
@@ -1473,14 +1604,18 @@ def my_requests(limit: int = Query(100, ge=1, le=200),
         for r in rows
     ]
     other_avatars = avatars_for(db, other_ids)
+    last = latest_messages(db, models.Message,
+                           models.Message.request_id,
+                           [r.id for r in rows], current_user.id)
     return [
-        request_to_dict(r, current_user, other_avatars.get(other_id))
+        request_to_dict(r, current_user, other_avatars.get(other_id),
+                        last.get(r.id))
         for r, other_id in zip(rows, other_ids)
     ]
 
 
 @app.patch("/requests/{request_id}", response_model=schemas.BorrowRequestOut)
-def act_on_request(request_id: int,
+def act_on_request(request_id: IdParam,
                    data: schemas.BorrowAction,
                    db: Session = Depends(get_db),
                    current_user: models.User = Depends(get_current_user)):
@@ -1574,7 +1709,7 @@ def offer_to_dict(o, helper_avatar=None):
 
 
 @app.post("/posts/{post_id}/offers", response_model=schemas.HelpOfferOut, status_code=201)
-def offer_help(post_id: int,
+def offer_help(post_id: IdParam,
                data: schemas.HelpOfferCreate,
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
@@ -1609,7 +1744,9 @@ def offer_help(post_id: int,
 
 
 @app.get("/posts/{post_id}/offers", response_model=list[schemas.HelpOfferOut])
-def list_offers(post_id: int,
+def list_offers(post_id: IdParam,
+                limit: int = Query(100, ge=1, le=200),
+                offset: int = Query(0, ge=0, le=100000),
                 db: Session = Depends(get_db),
                 current_user: models.User = Depends(get_current_user)):
     post = db.get(models.Post, post_id)
@@ -1621,7 +1758,9 @@ def list_offers(post_id: int,
     offers = (db.query(models.HelpOffer)
                 .options(joinedload(models.HelpOffer.helper))
                 .filter(models.HelpOffer.post_id == post.id)
-                .order_by(models.HelpOffer.created_at.desc())
+                .order_by(models.HelpOffer.created_at.desc(),
+                          models.HelpOffer.id.desc())
+                .limit(limit).offset(offset)
                 .all())
     helper_avatars = avatars_for(db, [o.helper_id for o in offers])
     return [offer_to_dict(o, helper_avatars.get(o.helper_id)) for o in offers]
@@ -1632,12 +1771,22 @@ def list_offers(post_id: int,
 # ---------------------------------------------------------
 
 @app.delete("/posts/{post_id}", status_code=204)
-def delete_post(post_id: int,
+def delete_post(post_id: IdParam,
                 db: Session = Depends(get_db),
                 current_user: models.User = Depends(get_current_user)):
     post = db.get(models.Post, post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
+    if engine.dialect.name == "postgresql":
+        # Serialize with act_on_request, which locks request+post:
+        # without this, delete could pass the busy check against a
+        # pending request while approve was committing, then delete
+        # the now-approved request and the post.
+        post = (db.query(models.Post)
+                  .filter(models.Post.id == post_id)
+                  .with_for_update().first())
+        if not post:
+            raise HTTPException(status_code=404, detail="Post not found")
 
     is_author = post.author_id == current_user.id
     is_admin = False
@@ -1702,7 +1851,7 @@ def message_to_dict(m, viewer):
 
 
 @app.get("/requests/{request_id}/messages", response_model=list[schemas.MessageOut])
-def list_messages(request_id: int,
+def list_messages(request_id: IdParam,
                   db: Session = Depends(get_db),
                   current_user: models.User = Depends(get_current_user)):
     req = get_request_for_participant(db, request_id, current_user)
@@ -1720,7 +1869,7 @@ def list_messages(request_id: int,
 
 
 @app.post("/requests/{request_id}/messages", response_model=schemas.MessageOut, status_code=201)
-def send_message(request_id: int,
+def send_message(request_id: IdParam,
                  data: schemas.MessageCreate,
                  db: Session = Depends(get_db),
                  current_user: models.User = Depends(get_current_user)):
@@ -1741,7 +1890,7 @@ def send_message(request_id: int,
 # Chats about help offers (one conversation per offer)
 # ---------------------------------------------------------
 
-def offer_thread_to_dict(o, viewer, other_avatar=None):
+def offer_thread_to_dict(o, viewer, other_avatar=None, last_message=None):
     i_am_asker = o.post.author_id == viewer.id
     other = o.helper if i_am_asker else o.post.author
     return {
@@ -1753,6 +1902,9 @@ def offer_thread_to_dict(o, viewer, other_avatar=None):
         "i_am_asker": i_am_asker,
         "message": o.message,
         "created_at": o.created_at,
+        "last_message": last_message[0] if last_message else None,
+        "last_message_at": last_message[1] if last_message else None,
+        "last_message_mine": last_message[2] if last_message else False,
     }
 
 
@@ -1765,7 +1917,7 @@ def get_offer_for_participant(db, offer_id, user):
 
 @app.get("/me/offers", response_model=list[schemas.OfferThreadOut])
 def my_offers(limit: int = Query(100, ge=1, le=200),
-              offset: int = Query(0, ge=0),
+              offset: int = Query(0, ge=0, le=100000),
               db: Session = Depends(get_db),
               current_user: models.User = Depends(get_current_user)):
     rows = (db.query(models.HelpOffer)
@@ -1788,14 +1940,18 @@ def my_offers(limit: int = Query(100, ge=1, le=200),
         for o in rows
     ]
     other_avatars = avatars_for(db, other_ids)
+    last = latest_messages(db, models.OfferMessage,
+                           models.OfferMessage.offer_id,
+                           [o.id for o in rows], current_user.id)
     return [
-        offer_thread_to_dict(o, current_user, other_avatars.get(other_id))
+        offer_thread_to_dict(o, current_user, other_avatars.get(other_id),
+                             last.get(o.id))
         for o, other_id in zip(rows, other_ids)
     ]
 
 
 @app.get("/offers/{offer_id}/messages", response_model=list[schemas.MessageOut])
-def list_offer_messages(offer_id: int,
+def list_offer_messages(offer_id: IdParam,
                         db: Session = Depends(get_db),
                         current_user: models.User = Depends(get_current_user)):
     offer = get_offer_for_participant(db, offer_id, current_user)
@@ -1810,7 +1966,7 @@ def list_offer_messages(offer_id: int,
 
 
 @app.post("/offers/{offer_id}/messages", response_model=schemas.MessageOut, status_code=201)
-def send_offer_message(offer_id: int,
+def send_offer_message(offer_id: IdParam,
                        data: schemas.MessageCreate,
                        db: Session = Depends(get_db),
                        current_user: models.User = Depends(get_current_user)):
@@ -1868,7 +2024,7 @@ def profile_to_dict(user, viewer, db):
 
 
 @app.get("/users/{user_id}", response_model=schemas.ProfileOut)
-def get_profile(user_id: int,
+def get_profile(user_id: IdParam,
                 db: Session = Depends(get_db),
                 current_user: models.User = Depends(get_current_user)):
     user = db.get(models.User, user_id)
@@ -1928,9 +2084,9 @@ def update_avatar(data: schemas.AvatarUpdate,
 
 
 @app.get("/users/{user_id}/posts", response_model=list[schemas.PostOut])
-def user_posts(user_id: int,
+def user_posts(user_id: IdParam,
                limit: int = Query(50, ge=1, le=100),
-               offset: int = Query(0, ge=0),
+               offset: int = Query(0, ge=0, le=100000),
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
     posts = (db.query(models.Post)
@@ -1946,7 +2102,9 @@ def user_posts(user_id: int,
 
 
 @app.get("/communities/{community_id}/members", response_model=list[schemas.MemberOut])
-def list_members(community_id: int,
+def list_members(community_id: IdParam,
+                 limit: int = Query(200, ge=1, le=500),
+                 offset: int = Query(0, ge=0, le=100000),
                  db: Session = Depends(get_db),
                  current_user: models.User = Depends(get_current_user)):
     require_active_member(db, current_user, community_id)
@@ -1957,6 +2115,7 @@ def list_members(community_id: int,
               .filter(models.CommunityMember.community_id == community_id,
                       models.CommunityMember.status == "active")
               .order_by(models.CommunityMember.role, models.User.name)
+              .limit(limit).offset(offset)
               .all())
     return [{
         "user_id": u.id,

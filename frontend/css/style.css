@@ -1076,3 +1076,17 @@ body.modal-open { overflow: hidden; }
 .msg.pending {
     opacity: 0.55;
 }
+
+/* Audit pass 2: long unbroken words must wrap inside cards instead
+   of clipping or pushing the layout sideways on small phones. */
+.post-body h3, .post-desc, .c-desc, .detail-desc, .conv-about,
+.conv-last, .member-row .grow, .profile-card .grow,
+.track-card h3, .thread-head strong {
+    overflow-wrap: anywhere;
+}
+.load-more-row { text-align: center; margin: 18px 0 28px; }
+
+/* iOS Safari auto-zooms when a focused input is under 16px. */
+@media (max-width: 640px) {
+    input, select, textarea { font-size: 16px; }
+}

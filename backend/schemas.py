@@ -3,6 +3,14 @@ from decimal import Decimal
 from typing import Literal, Optional
 from datetime import datetime
 
+def _reject_bool(value):
+    # JSON true/false is not a number, but Python bool is an int
+    # subclass and pydantic's lax mode happily reads true as 1 --
+    # duration_days=true approved a 1-day loan, price=true meant Rs 1.
+    if isinstance(value, bool):
+        raise ValueError("Must be a number, not true/false")
+    return value
+
 class UserCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
@@ -66,6 +74,11 @@ class PostCreate(BaseModel):
     description: Optional[str] = Field(default=None, max_length=2000)
     terms: Literal["lend", "rent", "giveaway"]
     price: Optional[Decimal] = Field(default=None, gt=0, le=Decimal('99999999.99'), decimal_places=2)
+
+    @field_validator("price", mode="before")
+    @classmethod
+    def price_not_bool(cls, value):
+        return _reject_bool(value)
     # Optional item photo, resized in the browser to two JPEG data
     # URLs: image_thumb (~400px, shown on cards) and image (~900px,
     # fetched only when the detail sheet opens). Both or neither;
@@ -139,6 +152,11 @@ class CommunityPostCreate(BaseModel):
     kind: Literal["offer", "request"]
     terms: Optional[Literal["lend", "rent", "giveaway"]] = None
     price: Optional[Decimal] = Field(default=None, gt=0, le=Decimal('99999999.99'), decimal_places=2)
+
+    @field_validator("price", mode="before")
+    @classmethod
+    def price_not_bool(cls, value):
+        return _reject_bool(value)
     image: Optional[str] = Field(default=None, max_length=600000)
     image_thumb: Optional[str] = Field(default=None, max_length=150000)
 
@@ -155,6 +173,11 @@ class BorrowAction(BaseModel):
     # borrowed for. Optional so older clients (the messages page) keep
     # working; the server falls back to a default when it is missing.
     duration_days: Optional[int] = Field(default=None, ge=1, le=90)
+
+    @field_validator("duration_days", mode="before")
+    @classmethod
+    def duration_not_bool(cls, value):
+        return _reject_bool(value)
 
 class BorrowRequestOut(BaseModel):
     id: int
@@ -177,6 +200,10 @@ class BorrowRequestOut(BaseModel):
     duration_days: Optional[int] = None
     total_price: Optional[float] = None
     is_overdue: bool = False   # computed: active and past its due date
+    # Latest chat message, for the conversation list preview/sort
+    last_message: Optional[str] = None
+    last_message_at: Optional[datetime] = None
+    last_message_mine: bool = False
 
 
 class HelpOfferCreate(BaseModel):
@@ -210,6 +237,9 @@ class OfferThreadOut(BaseModel):
     i_am_asker: bool
     message: Optional[str]
     created_at: datetime
+    last_message: Optional[str] = None
+    last_message_at: Optional[datetime] = None
+    last_message_mine: bool = False
 
 
 class ProfileUpdate(BaseModel):

@@ -44,8 +44,12 @@ renderIcons();
 // A toast is a small message that floats above the page (and above
 // the mobile bottom bar), then disappears by itself. Unlike the old
 // notice line at the top of a page, you see it wherever you scrolled.
+let sessionExpiring = false;   // set once; suppresses follow-on error toasts
 function toast(text, type) {
     if (!text) { return; }
+    // After a 401 the redirect + login flash already explain it;
+    // caller error toasts on top are just noise.
+    if (sessionExpiring && type === "error") { return; }
     let box = document.getElementById("toastBox");
     if (!box) {
         box = document.createElement("div");
@@ -216,12 +220,58 @@ function attachCounter(textarea) {
 // Session expired: remember why, so the login page can explain
 // instead of silently dumping the user there.
 function sessionExpired() {
+    if (sessionExpiring) { return; }
+    sessionExpiring = true;
     clearSignedIn();
     try {
         sessionStorage.setItem("flashMessage",
             "Your session expired. Please sign in again to continue.");
+        // Come back to this page (chat, profile, #post) after login
+        // instead of always landing on the home feed.
+        sessionStorage.setItem("returnTo",
+            (window.location.pathname.split("/").pop() || "index.html")
+            + window.location.hash);
     } catch (error) { /* private mode: the redirect still works */ }
     window.location.href = "login.html";
+}
+
+// Where to land after a successful sign-in: the page the session
+// expired on, if it is one of ours, else the home feed.
+function postLoginTarget() {
+    try {
+        const target = sessionStorage.getItem("returnTo");
+        sessionStorage.removeItem("returnTo");
+        if (target && /^[a-z]+\.html(#.*)?$/.test(target)
+                && target.indexOf("login.html") !== 0
+                && target.indexOf("register.html") !== 0) {
+            return target;
+        }
+    } catch (error) { /* ignore */ }
+    return "index.html";
+}
+
+// True once the user starts a sign-in attempt (form submit or Google
+// credential); the login page's "already signed in" probe must not
+// redirect as the previous user while a switch is in flight.
+let authAttemptStarted = false;
+
+// Confirm the session cookie actually stuck before treating sign-in
+// as done. If the browser blocked the cross-site cookie, login
+// "succeeds" but every page 401s into a misleading expired-loop;
+// say what really happened instead. Returns true when signed in.
+async function verifySessionCookie(messageEl) {
+    try {
+        const response = await fetchWithTimeout(API_URL + "/me", {
+            credentials: "include"
+        });
+        if (response.ok) { return true; }
+    } catch (error) { /* fall through to the message below */ }
+    const text = "Your browser blocked the session cookie, so sign-in " +
+        "cannot stick. Allow cookies for this site (or turn off strict " +
+        "tracking protection for it) and try again.";
+    if (messageEl) { showMessage(messageEl, text, "error"); }
+    else { toast(text, "error"); }
+    return false;
 }
 
 
@@ -265,7 +315,9 @@ function avatarHtml(name, avatar, classes) {
     if (src) {
         return '<span class="' + cls + '">' +
             '<img src="' + escapeHtml(src) + '" alt="' +
-            escapeHtml(name) + '\'s profile picture" loading="lazy">' +
+            escapeHtml(name) + '\'s profile picture" loading="lazy" ' +
+            'onerror="this.parentNode.textContent=\'' +
+            escapeHtml(initialsOf(name)) + '\'">' +
             '</span>';
     }
     return '<span class="' + cls + '">' + escapeHtml(initialsOf(name)) + '</span>';
@@ -448,7 +500,7 @@ function postThumbHtml(post, info) {
     if (src) {
         return '<div class="post-thumb has-photo">' +
             '<img src="' + escapeHtml(src) + '" alt="' +
-                escapeHtml(post.title) + '" loading="lazy">' +
+                escapeHtml(post.title) + '" loading="lazy" onerror="this.style.display=\'none\'">' +
             badge + '</div>';
     }
     return '<div class="post-thumb">' +
@@ -493,36 +545,39 @@ function attachItemPhotoPicker(field, state) {
         remove.hidden = !src;
     }
 
-    // Generation counter: removing/resetting while a photo is still
-    // processing must not let the finished photo resurrect into the
-    // (possibly next) form.
-    let generation = 0;
+    // Generation counter lives on the shared state object, not in
+    // this closure: the community page re-attaches the picker on
+    // every render, and a fresh closure counter would let a photo
+    // that was still processing resurrect into the next form after
+    // the user abandoned the previous one.
+    if (state._gen === undefined) { state._gen = 0; }
     pick.addEventListener("click", function () { input.click(); });
     remove.addEventListener("click", function () {
-        generation++;
+        state._gen++;
         state.image = null;
         state.image_thumb = null;
+        state.processing = false;
         input.value = "";
         refresh();
     });
     input.addEventListener("change", async function () {
         const file = input.files && input.files[0];
         if (!file) { return; }
-        const gen = ++generation;
+        const gen = ++state._gen;
         state.processing = true;
         remove.disabled = true;
         const restore = setBusy(pick, "Preparing\u2026");
         try {
             const images = await fileToItemImages(file);
-            if (gen === generation) {
+            if (gen === state._gen) {
                 state.image = images.image;
                 state.image_thumb = images.image_thumb;
             }
             refresh();
         } catch (error) {
-            if (gen === generation) { toast(error.message, "error"); }
+            if (gen === state._gen) { toast(error.message, "error"); }
         } finally {
-            state.processing = false;
+            if (gen === state._gen) { state.processing = false; }
             remove.disabled = false;
             restore();
             refresh();
@@ -532,9 +587,10 @@ function attachItemPhotoPicker(field, state) {
 
     refresh();
     return function reset() {
-        generation++;
+        state._gen++;
         state.image = null;
         state.image_thumb = null;
+        state.processing = false;
         input.value = "";
         refresh();
     };
@@ -573,7 +629,7 @@ function setupGoogleSignIn(messageEl) {
                     size: "large",
                     text: "continue_with",
                     shape: "pill",
-                    width: 320
+                    width: Math.min(320, Math.max(200, window.innerWidth - 80))
                 });
                 box.hidden = false;
             };
@@ -585,6 +641,7 @@ function setupGoogleSignIn(messageEl) {
 }
 
 async function handleGoogleCredential(credential, messageEl) {
+    authAttemptStarted = true;   // stop the login probe hijacking this
     try {
         const response = await fetchWithTimeout(API_URL + "/auth/google", {
             method: "POST",
@@ -595,10 +652,11 @@ async function handleGoogleCredential(credential, messageEl) {
         });
         const data = await response.json().catch(function () { return null; });
         if (response.ok && data && data.access_token) {
-            // The server set the httpOnly session cookie; we only
-            // remember locally that we are signed in.
+            // The server set the httpOnly session cookie; verify the
+            // browser kept it before claiming success.
+            if (!(await verifySessionCookie(messageEl))) { return; }
             markSignedIn();
-            window.location.href = "index.html";
+            window.location.href = postLoginTarget();
             return;
         }
         const text = response.status === 429
@@ -615,6 +673,16 @@ async function handleGoogleCredential(credential, messageEl) {
         if (messageEl) { showMessage(messageEl, text, "error"); }
         else { toast(text, "error"); }
     }
+}
+
+// Rent price must match the backend: above 0, at most 99,999,999.99,
+// at most 2 decimal places, and a real finite number (1e999 typed
+// into a number box becomes Infinity, which JSON sends as null).
+function validRentPrice(value) {
+    const price = Number(value);
+    return value !== "" && isFinite(price) && price > 0
+        && price <= 99999999.99
+        && Math.round(price * 100) === price * 100;
 }
 
 // Search boxes get a clear (\u00D7) button that appears once you type.
@@ -906,7 +974,7 @@ function openItemDetail(post, trigger, focusRequest) {
     const thumbSrc = safeItemImageSrc(post.image_thumb);
     const heroHtml = thumbSrc
         ? '<div class="item-hero"><img src="' + escapeHtml(thumbSrc) +
-          '" alt="' + escapeHtml(post.title) + '"></div>'
+          '" alt="' + escapeHtml(post.title) + '" onerror="this.parentNode.style.display=\'none\'"></div>'
         : '';
 
     const backdrop = document.createElement("div");
@@ -1023,11 +1091,20 @@ function openItemDetail(post, trigger, focusRequest) {
                     button.removeAttribute("data-act");
                     button.textContent = "Request sent";
                 });
-                closeItemDetail();
+                // Only close if THIS sheet is still the open one --
+                // the user may have closed it while sending and
+                // opened another item since.
+                if (document.getElementById("itemModalBackdrop") === backdrop) {
+                    closeItemDetail();
+                }
                 toast("Request sent. Chat with the owner in Messages; " +
                       "follow progress in Tracking.", "success");
             } catch (error) {
-                // Includes the 409 "already have an open request".
+                // Includes the 409 "already have an open request":
+                // reflect that on the card so it stops offering.
+                if (/already have an open request/.test(error.message)) {
+                    post.i_requested = true;
+                }
                 sending = false;
                 agree.disabled = false;
                 toast(error.message, "error");
@@ -1142,16 +1219,28 @@ function formatDate(iso) {
 // a non-sensitive flag so protected pages know whether to bother
 // loading or go straight to login; the server still checks the
 // cookie on every request, so faking the flag gains nothing.
+// Storage can throw where it is blocked (sandboxed iframe, some
+// privacy modes); an unguarded throw here killed the whole script.
+// Fall back to a memory flag -- the cookie is the real session.
+let signedInMemory = false;
 function isSignedIn() {
-    return localStorage.getItem("sharekart_signed_in") === "1";
+    try {
+        return localStorage.getItem("sharekart_signed_in") === "1";
+    } catch (error) { return signedInMemory; }
 }
 function markSignedIn() {
-    localStorage.setItem("sharekart_signed_in", "1");
-    localStorage.removeItem("token");   // pre-cookie sessions
+    signedInMemory = true;
+    try {
+        localStorage.setItem("sharekart_signed_in", "1");
+        localStorage.removeItem("token");   // pre-cookie sessions
+    } catch (error) { /* memory flag above still works */ }
 }
 function clearSignedIn() {
-    localStorage.removeItem("sharekart_signed_in");
-    localStorage.removeItem("token");
+    signedInMemory = false;
+    try {
+        localStorage.removeItem("sharekart_signed_in");
+        localStorage.removeItem("token");
+    } catch (error) { /* ignore */ }
 }
 
 // Fetch with a timeout, so a hung request cannot spin forever.
@@ -1305,6 +1394,8 @@ if (protectedPages.includes(currentPage)) {
             if (event.metaKey || event.ctrlKey || event.shiftKey
                     || event.altKey || event.button === 1) { return; }
             event.preventDefault();
+            if (link.dataset.signingOut) { return; }
+            link.dataset.signingOut = "1";
             try {
                 const response = await fetchWithTimeout(API_URL + "/auth/logout", {
                     method: "POST",
@@ -1315,6 +1406,7 @@ if (protectedPages.includes(currentPage)) {
             } catch (error) {
                 // Cookie still valid: going to login would bounce
                 // straight back via its /me probe. Stay and say so.
+                delete link.dataset.signingOut;
                 toast("Could not sign out. Check your connection and try again.", "error");
                 return;
             }
@@ -1362,12 +1454,14 @@ if (loginForm) {
     // user starts typing/submitting (they may be switching accounts).
     let loginTouched = false;
     loginForm.addEventListener("input", function () { loginTouched = true; });
+    loginForm.addEventListener("focusin", function () { loginTouched = true; });
+    loginForm.addEventListener("submit", function () { loginTouched = true; });
     if (!/[?&]signedout=1/.test(window.location.search)) {
         fetchWithTimeout(API_URL + "/me", { credentials: "include" })
             .then(function (response) {
-                if (response.ok && !loginTouched) {
+                if (response.ok && !loginTouched && !authAttemptStarted) {
                     markSignedIn();
-                    window.location.href = "index.html";
+                    window.location.href = postLoginTarget();
                 }
             })
             .catch(function () { /* stay on the form */ });
@@ -1386,6 +1480,7 @@ if (loginForm) {
 
         // Prevent page refresh
         event.preventDefault();
+        authAttemptStarted = true;
 
         const emailInput = document.getElementById("email");
         const passwordInput = document.getElementById("password");
@@ -1418,9 +1513,11 @@ if (loginForm) {
             const data = await response.json().catch(function () { return null; });
 
             if (response.ok) {
-                // Session cookie set by the server; keep only the flag.
+                // Session cookie set by the server; verify the
+                // browser kept it, then keep only the local flag.
+                if (!(await verifySessionCookie(message))) { restore(); return; }
                 markSignedIn();
-                window.location.href = "index.html";
+                window.location.href = postLoginTarget();
                 return; // keep the busy state while the page changes
             }
             const text = response.status === 429
@@ -1451,9 +1548,26 @@ if (registerForm) {
 
     setupGoogleSignIn(message);
 
+    // Already signed in? Registering would silently replace the
+    // session. Send them home instead (sign out first to switch).
+    let registerTouched = false;
+    registerForm.addEventListener("input", function () { registerTouched = true; });
+    registerForm.addEventListener("focusin", function () { registerTouched = true; });
+    if (!/[?&]signedout=1/.test(window.location.search)) {
+        fetchWithTimeout(API_URL + "/me", { credentials: "include" })
+            .then(function (response) {
+                if (response.ok && !registerTouched && !authAttemptStarted) {
+                    markSignedIn();
+                    window.location.href = "index.html";
+                }
+            })
+            .catch(function () { /* stay on the form */ });
+    }
+
     registerForm.addEventListener("submit", async function (event) {
 
         event.preventDefault();
+        authAttemptStarted = true;
 
         const nameInput = document.getElementById("fullName");
         const emailInput = document.getElementById("email");
@@ -1493,7 +1607,9 @@ if (registerForm) {
             });
 
             if (response.ok) {
-                // Registering signs you straight in (session cookie).
+                // Registering signs you straight in (session cookie);
+                // verify the browser kept it first.
+                if (!(await verifySessionCookie(message))) { restore(); return; }
                 markSignedIn();
                 showMessage(message, "Account created. Welcome to ShareKart!", "success");
                 setTimeout(function () { window.location.href = "index.html"; }, 800);
@@ -1542,6 +1658,8 @@ if (feed) {
     let activeType = "all";    // All / lend / rent / giveaway
     let searchText = "";
     let searchTimer = null;
+    const PAGE_SIZE = 50;
+    let feedHasMore = false;   // a full page came back: older items exist
 
     /* ----- small helpers ----- */
 
@@ -1621,14 +1739,23 @@ if (feed) {
 
     /* ----- talking to the backend ----- */
 
-    async function loadPosts() {
+    async function loadPosts(append) {
         const asked = searchText.trim();
-        const path = asked
-            ? "/posts?q=" + encodeURIComponent(asked)
-            : "/posts";
-        const data = await api(path);
+        const type = activeType;
+        // Filter on the SERVER: filtering page 1 in the browser hid
+        // older rentals/giveaways behind newer lends.
+        const params = new URLSearchParams({
+            limit: String(PAGE_SIZE),
+            offset: String(append ? posts.length : 0)
+        });
+        if (asked) { params.set("q", asked); }
+        if (type !== "all") { params.set("terms", type); }
+        const data = await api("/posts?" + params.toString());
         // A slower earlier search must not overwrite newer results.
-        if (data && asked === searchText.trim()) { posts = data; }
+        if (data && asked === searchText.trim() && type === activeType) {
+            posts = append ? posts.concat(data) : data;
+            feedHasMore = data.length === PAGE_SIZE;
+        }
     }
 
     async function refreshFeed() {
@@ -1653,7 +1780,7 @@ if (feed) {
 
     // Delete your own post -> DELETE /posts/{id}
     async function deletePost(id, button) {
-        if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
+        if (!window.confirm("Delete this post? This cannot be undone.\n\nIts requests, chats and tracking history will also be removed.")) { return; }
         const restore = setBusy(button, "Deleting\u2026");
         try {
             await api("/posts/" + id, { method: "DELETE" });
@@ -1680,6 +1807,10 @@ if (feed) {
             return;
         }
 
+        if (homePhoto.processing) {
+            showMessage(message, "Your photo is still preparing. Give it a second, then post.", "error");
+            return;
+        }
         const body = { title: title, description: description || null, terms: terms };
         if (homePhoto.image) {
             body.image = homePhoto.image;
@@ -1688,9 +1819,9 @@ if (feed) {
 
         if (terms === "rent") {
             const priceInput = document.getElementById("homePrice");
-            if (priceInput.value === "" || Number(priceInput.value) <= 0) {
+            if (!validRentPrice(priceInput.value)) {
                 markInvalid(priceInput, message,
-                    "Rentals need a price per day above \u20B90. Choose Lend or Giveaway if it is free.");
+                    "Enter a price per day above \u20B90 (at most 2 decimal places). Choose Lend or Giveaway if it is free.");
                 return;
             }
             body.price = Number(priceInput.value);
@@ -1757,21 +1888,37 @@ if (feed) {
         );
     }
 
+    // "Load more" sits under the feed; shown only when a full page
+    // came back, so the count never silently truncates at 50.
+    feed.insertAdjacentHTML("afterend",
+        '<p class="load-more-row"><button type="button" class="mini-btn" ' +
+        'id="feedLoadMore" hidden>Load more items</button></p>');
+    const feedLoadMore = document.getElementById("feedLoadMore");
+    feedLoadMore.addEventListener("click", async function () {
+        const restore = setBusy(feedLoadMore, "Loading\u2026");
+        try {
+            await loadPosts(true);
+            renderFeed();
+        } catch (error) {
+            notify(error.message, "error");
+        } finally {
+            restore();
+        }
+    });
+
     function renderFeed() {
 
-        const visible = posts.filter(function (post) {
-            return activeType === "all" || post.terms === activeType;
-        });
-
-        feed.innerHTML = visible.map(buildCard).join("");
+        feed.innerHTML = posts.map(buildCard).join("");
 
         emptyState.textContent = searchText.trim() || activeType !== "all"
             ? "No items match your search or filter. Try clearing the search."
             : "Nothing shared yet. Tap Post to share the first item, or join a community to see items shared there.";
-        emptyState.hidden = visible.length !== 0;
+        emptyState.hidden = posts.length !== 0;
 
         resultCount.textContent =
-            visible.length + (visible.length === 1 ? " item" : " items");
+            posts.length + (posts.length === 1 ? " item" : " items") +
+            (feedHasMore ? " (more below)" : "");
+        feedLoadMore.hidden = !feedHasMore;
 
         renderIcons();
     }
@@ -1801,7 +1948,7 @@ if (feed) {
                 other.classList.toggle("active", isActive);
                 other.setAttribute("aria-pressed", String(isActive));
             });
-            renderFeed();
+            refreshFeed();   // terms filter runs on the server now
         });
     });
 
@@ -1893,6 +2040,11 @@ if (communityApp) {
     let members = [];         // from GET /communities/{id}/members
     let postFormOpen = false;
     const communityPhoto = { image: null, image_thumb: null };
+    function clearCommunityPhoto() {
+        communityPhoto._gen = (communityPhoto._gen || 0) + 1;
+        clearCommunityPhoto();
+        communityPhoto.processing = false;
+    }
     let searchTimer = null;
     let offersByPost = {};    // postId -> people who offered help (opened by the asker)
     let detailError = null;   // set when a community fails to load (shows Retry)
@@ -2004,13 +2156,26 @@ if (communityApp) {
 
     /* ----- talking to the backend ----- */
 
-    async function loadCommunities() {
+    const COMM_PAGE = 50;
+    let commHasMore = false;
+    async function loadCommunities(append) {
         const asked = query.trim();
-        const path = asked
-            ? "/communities?q=" + encodeURIComponent(asked)
-            : "/communities";
-        const data = await api(path);
-        if (data && asked === query.trim()) { communities = data; }
+        const forTab = tab;
+        // Mine/Discover filter on the SERVER before pagination;
+        // filtering page 1 in the browser hid joined communities
+        // that sorted beyond the first 50.
+        const params = new URLSearchParams({
+            limit: String(COMM_PAGE),
+            offset: String(append ? communities.length : 0)
+        });
+        if (asked) { params.set("q", asked); }
+        else if (forTab === "mine") { params.set("mine", "true"); }
+        else { params.set("discover", "true"); }
+        const data = await api("/communities?" + params.toString());
+        if (data && asked === query.trim() && forTab === tab) {
+            communities = append ? communities.concat(data) : data;
+            commHasMore = data.length === COMM_PAGE;
+        }
     }
 
     async function loadDetailData() {
@@ -2018,7 +2183,8 @@ if (communityApp) {
         const c = findCommunity(id);
         detailError = null;
         try {
-            const loadedPosts = (await api("/communities/" + id + "/posts")) || [];
+            const loadedPosts = (await api(
+                "/communities/" + id + "/posts?limit=100")) || [];
             const loadedMembers = (await api("/communities/" + id + "/members")) || [];
             const loadedRequests = (c && c.my_role === "admin")
                 ? ((await api("/communities/" + id + "/requests")) || [])
@@ -2050,15 +2216,26 @@ if (communityApp) {
             : '<button type="button" class="card-action" data-act="request" data-id="' + c.id + '">Request to join</button>';
     }
 
+    grid.insertAdjacentHTML("afterend",
+        '<p class="load-more-row"><button type="button" class="mini-btn" ' +
+        'id="commLoadMore" hidden>Load more communities</button></p>');
+    const commLoadMore = document.getElementById("commLoadMore");
+    commLoadMore.addEventListener("click", async function () {
+        const restore = setBusy(commLoadMore, "Loading\u2026");
+        try {
+            await loadCommunities(true);
+            renderList();
+        } catch (error) {
+            notify(error.message, "error");
+        } finally {
+            restore();
+        }
+    });
+
     function renderList() {
 
         const q = query.trim();
-
-        // While searching, show every match; otherwise show the chosen tab
-        const items = communities.filter(function (c) {
-            if (q !== "") { return true; }
-            return tab === "mine" ? c.my_status === "active" : c.my_status !== "active";
-        });
+        const items = communities;   // already filtered server-side
 
         grid.innerHTML = items.map(function (c) {
             return (
@@ -2088,7 +2265,10 @@ if (communityApp) {
         }
 
         emptyState.hidden = items.length !== 0;
-        resultCount.textContent = items.length + (items.length === 1 ? " community" : " communities");
+        resultCount.textContent = items.length +
+            (items.length === 1 ? " community" : " communities") +
+            (commHasMore ? " (more below)" : "");
+        commLoadMore.hidden = !commHasMore;
 
         renderIcons();
     }
@@ -2291,6 +2471,15 @@ if (communityApp) {
 
     function renderDetail() {
 
+        // Preserve an in-progress post draft: approving a join
+        // request or toggling offers re-renders the whole view and
+        // used to discard typed title/description/terms/price.
+        const draft = {};
+        ["postTitle", "postDescription", "postTerms", "postPrice"].forEach(function (id) {
+            const el = document.getElementById(id);
+            if (el) { draft[id] = el.value; }
+        });
+
         const c = findCommunity(openId);
 
         if (!c) {
@@ -2340,9 +2529,11 @@ if (communityApp) {
 
             '<div class="tabs">' +
                 '<button type="button" class="tab' + (detailTab === "offers" ? ' active' : '') +
-                    '" data-dtab="offers">Offers (' + offers.length + ')</button>' +
+                    '" data-dtab="offers">Offers (' + offers.length +
+                    (posts.length >= 100 ? "+" : "") + ')</button>' +
                 '<button type="button" class="tab' + (detailTab === "requests" ? ' active' : '') +
-                    '" data-dtab="requests">Requests (' + requests.length + ')</button>' +
+                    '" data-dtab="requests">Requests (' + requests.length +
+                    (posts.length >= 100 ? "+" : "") + ')</button>' +
                 '<button type="button" class="tab' + (detailTab === "members" ? ' active' : '') +
                     '" data-dtab="members">Members (' + c.member_count + ')</button>' +
                 (detailTab === "members" ? '' :
@@ -2356,6 +2547,16 @@ if (communityApp) {
                 ? membersHtml()
                 : '<section class="feed" aria-label="Community posts">' + feedHtml + '</section>');
 
+        Object.keys(draft).forEach(function (id) {
+            const el = document.getElementById(id);
+            if (el) {
+                el.value = draft[id];
+                if (id === "postTerms") {
+                    const priceField = document.getElementById("priceField");
+                    if (priceField) { priceField.hidden = el.value !== "rent"; }
+                }
+            }
+        });
         attachCounter(document.getElementById("postDescription"));
         attachItemPhotoPicker(
             document.getElementById("postPhotoField"), communityPhoto);
@@ -2366,8 +2567,7 @@ if (communityApp) {
         openId = id;
         detailTab = "offers";
         postFormOpen = false;
-        communityPhoto.image = null;
-        communityPhoto.image_thumb = null;
+        clearCommunityPhoto();
         offersByPost = {};
         notify("");
         showView("detail");
@@ -2384,13 +2584,19 @@ if (communityApp) {
         const restore = setBusy(button, "Joining\u2026");
         try {
             const result = await api("/communities/" + id + "/join", { method: "POST" });
-            if (!result) { return; }
-            await loadCommunities();
+            if (!result) { restore(); return; }
             if (result.status === "active") {
+                // Switch tab BEFORE reloading: the list is filtered
+                // server-side, and the just-joined community is no
+                // longer in Discover -- showDetail needs it in Mine.
                 setActiveTab("mine");
+                query = "";
+                searchInput.value = "";
+                await loadCommunities();
                 await showDetail(id);
                 notify("You joined the community.", "success");
             } else {
+                await loadCommunities();
                 renderList();
                 notify("Request sent. The admin will review it.", "success");
             }
@@ -2424,8 +2630,12 @@ if (communityApp) {
 
     // Offer help on someone's request -> POST /posts/{id}/offers
     async function offerHelp(id, button) {
-        const text = window.prompt("Add a short message (optional):", "");
+        const text = window.prompt("Add a short message (optional, up to 500 characters):", "");
         if (text === null) { return; }
+        if (text.trim().length > 500) {
+            notify("That message is over 500 characters. Shorten it and try again.", "error");
+            return;
+        }
         const restore = setBusy(button, "Sending\u2026");
         try {
             const created = await api("/posts/" + id + "/offers", {
@@ -2461,7 +2671,7 @@ if (communityApp) {
 
     // Delete a post -> DELETE /posts/{id}
     async function deletePost(id, button) {
-        if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
+        if (!window.confirm("Delete this post? This cannot be undone.\n\nIts requests, chats and tracking history will also be removed.")) { return; }
         const restore = setBusy(button, "Deleting\u2026");
         try {
             await api("/posts/" + id, { method: "DELETE" });
@@ -2530,6 +2740,10 @@ if (communityApp) {
             return;
         }
 
+        if (communityPhoto.processing) {
+            showMessage(message, "Your photo is still preparing. Give it a second, then post.", "error");
+            return;
+        }
         const body = {
             title: title,
             description: description || null,
@@ -2544,9 +2758,9 @@ if (communityApp) {
             body.terms = document.getElementById("postTerms").value;
             if (body.terms === "rent") {
                 const priceInput = document.getElementById("postPrice");
-                if (priceInput.value === "" || Number(priceInput.value) <= 0) {
+                if (!validRentPrice(priceInput.value)) {
                     markInvalid(priceInput, message,
-                        "Rentals need a price per day above \u20B90. Choose Lend or Giveaway if it is free.");
+                        "Enter a price per day above \u20B90 (at most 2 decimal places). Choose Lend or Giveaway if it is free.");
                     return;
                 }
                 body.price = Number(priceInput.value);
@@ -2563,8 +2777,7 @@ if (communityApp) {
 
             if (created) {
                 postFormOpen = false;
-                communityPhoto.image = null;
-                communityPhoto.image_thumb = null;
+                clearCommunityPhoto();
                 await loadDetailData();
                 renderDetail();
                 notify("Posted.", "success");
@@ -2572,6 +2785,7 @@ if (communityApp) {
             }
         } catch (error) {
             showMessage(message, error.message, "error");
+        } finally {
             restore();
         }
     }
@@ -2584,8 +2798,7 @@ if (communityApp) {
         if (tabButton) {
             detailTab = tabButton.dataset.dtab;
             postFormOpen = false;
-            communityPhoto.image = null;
-            communityPhoto.image_thumb = null;
+            clearCommunityPhoto();
             renderDetail();
             return;
         }
@@ -2614,8 +2827,7 @@ if (communityApp) {
 
         if (act === "cancel-post") {
             postFormOpen = false;
-            communityPhoto.image = null;
-            communityPhoto.image_thumb = null;
+            clearCommunityPhoto();
             renderDetail();
         }
 
@@ -2788,8 +3000,8 @@ if (chatApp) {
     async function loadConversations() {
 
         const results = await Promise.all([
-            api("/me/requests"),
-            api("/me/offers").catch(function () { return []; })   // older backend: no offers yet
+            api("/me/requests?limit=200"),
+            api("/me/offers?limit=200").catch(function () { return []; })
         ]);
 
         const borrow = (results[0] || []).map(function (r) {
@@ -2797,7 +3009,9 @@ if (chatApp) {
                 key: "r" + r.id, kind: "borrow", id: r.id,
                 name: r.other_name, avatar: r.other_avatar, about: r.post_title,
                 status: r.status, owner: r.i_am_owner, terms: r.terms,
-                message: r.message, createdAt: r.created_at
+                message: r.message, createdAt: r.created_at,
+                lastMessage: r.last_message, lastAt: r.last_message_at,
+                lastMine: r.last_message_mine
             };
         });
 
@@ -2806,7 +3020,9 @@ if (chatApp) {
                 key: "o" + o.id, kind: "offer", id: o.id,
                 name: o.other_name, avatar: o.other_avatar, about: o.post_title,
                 status: "offer", owner: o.i_am_asker, terms: null,
-                message: o.message, createdAt: o.created_at
+                message: o.message, createdAt: o.created_at,
+                lastMessage: o.last_message, lastAt: o.last_message_at,
+                lastMine: o.last_message_mine
             };
         });
 
@@ -2817,8 +3033,10 @@ if (chatApp) {
                 c.status = pendingActions.get(c.key);
             }
         });
+        // Sort by real chat activity, not request creation time.
         conversations = borrow.concat(offers).sort(function (a, b) {
-            return toDate(b.createdAt) - toDate(a.createdAt);
+            return toDate(b.lastAt || b.createdAt)
+                 - toDate(a.lastAt || a.createdAt);
         });
     }
 
@@ -2836,13 +3054,25 @@ if (chatApp) {
             const lastId = function (rows) { return rows.length ? rows[rows.length - 1].id : 0; };
             // Keep not-yet-confirmed optimistic messages: a poll
             // landing mid-send must not make your message vanish.
+            // Drop a pending bubble only when the server has MORE
+            // copies of that text than we already show confirmed --
+            // sending "ok" twice must not let the first server copy
+            // swallow the second pending one.
+            const confirmed = messages.filter(function (m) { return !m.pending; });
             const pending = messages.filter(function (m) {
                 if (!m.pending) { return false; }
-                // Poll already has the server copy: drop the twin.
-                return !data.some(function (row) {
+                const serverCopies = data.filter(function (row) {
                     return row.mine && row.body === m.body
                         && Math.abs(toDate(row.created_at) - toDate(m.created_at)) < 120000;
-                });
+                }).length;
+                const shownCopies = confirmed.filter(function (row) {
+                    return row.mine && row.body === m.body;
+                }).length;
+                if (serverCopies > shownCopies) {
+                    confirmed.push(m);   // account for this twin
+                    return false;
+                }
+                return true;
             });
             const merged = data.concat(pending);
             const changed = forceBottom || merged.length !== messages.length || lastId(data) !== lastId(messages.filter(function (m) { return !m.pending; }));
@@ -2861,6 +3091,9 @@ if (chatApp) {
     /* ----- drawing the page ----- */
 
     function previewText(c) {
+        if (c.lastMessage) {
+            return (c.lastMine ? "You: " : "") + c.lastMessage;
+        }
         if (c.message) { return c.message; }
         if (c.kind === "offer") { return c.owner ? "Offered to help" : "You offered to help"; }
         return c.owner ? "Wants to borrow this" : "You asked for this";
@@ -3054,13 +3287,16 @@ if (chatApp) {
                     const current = findConversation(c.key) || c;
                     current.status = previousStatus;
                     renderConversations();
-                    renderContext(current);
+                    // Only redraw the context bar if this chat is
+                    // still open; the user may have switched chats.
+                    if (c.key === activeKey) { renderContext(current); }
                 }
             );
             pendingActions.delete(c.key);
             await loadConversations();
             renderConversations();
-            renderContext(findConversation(activeKey));
+            const openNow = findConversation(activeKey);
+            if (openNow) { renderContext(openNow); }
             notify(doneText[action], "success");
         } catch (error) {
             pendingActions.delete(c.key);
@@ -3213,6 +3449,8 @@ if (profileApp) {
     // Photo chosen in the edit form but not saved yet:
     // undefined = unchanged, a data URL = new photo, null = remove.
     let pendingAvatar = undefined;
+    let avatarGen = 0;          // stale photo processing must not win
+    let avatarProcessing = false;
 
     /* ----- small helpers ----- */
 
@@ -3405,7 +3643,7 @@ if (profileApp) {
 
             const results = await Promise.all([
                 api("/users/" + wanted),
-                api("/users/" + wanted + "/posts")
+                api("/users/" + wanted + "/posts?limit=100")
             ]);
 
             if (window.location.hash !== wantedHash) { return; }  // moved on
@@ -3428,6 +3666,10 @@ if (profileApp) {
             return;
         }
 
+        if (avatarProcessing) {
+            showMessage(message, "Your photo is still preparing. Give it a second, then save.", "error");
+            return;
+        }
         const restore = setBusy(form.querySelector("button[type=submit]"), "Saving\u2026");
 
         try {
@@ -3465,6 +3707,7 @@ if (profileApp) {
             }
         } catch (error) {
             showMessage(message, error.message, "error");
+        } finally {
             restore();
         }
     }
@@ -3473,7 +3716,7 @@ if (profileApp) {
     // (openItemDetail), which shows the guidelines first.
 
     async function deletePost(id, button) {
-        if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
+        if (!window.confirm("Delete this post? This cannot be undone.\n\nIts requests, chats and tracking history will also be removed.")) { return; }
         const restore = setBusy(button, "Deleting\u2026");
         try {
             await api("/posts/" + id, { method: "DELETE" });
@@ -3498,10 +3741,12 @@ if (profileApp) {
 
         const act = button.dataset.act;
 
-        if (act === "edit-profile") { editing = true; pendingAvatar = undefined; render(); document.getElementById("pName").focus(); }
-        if (act === "cancel-edit") { editing = false; pendingAvatar = undefined; render(); }
+        if (act === "edit-profile") { editing = true; pendingAvatar = undefined; avatarGen++; render(); document.getElementById("pName").focus(); }
+        if (act === "cancel-edit") { editing = false; pendingAvatar = undefined; avatarGen++; avatarProcessing = false; render(); }
         if (act === "change-photo") { document.getElementById("pAvatarFile").click(); }
         if (act === "remove-photo") {
+            avatarGen++;   // a still-processing photo must not reappear
+            avatarProcessing = false;
             pendingAvatar = null;
             renderKeepingEdits();
             say("Photo will be removed when you save.");
@@ -3522,14 +3767,18 @@ if (profileApp) {
         const file = event.target.files && event.target.files[0];
         event.target.value = "";   // same file can be re-chosen after an error
         if (!file) { return; }
+        const gen = ++avatarGen;
+        avatarProcessing = true;
         try {
             const dataUrl = await fileToAvatarDataUrl(file);
-            if (!editing) { return; }   // edit form closed meanwhile
+            if (!editing || gen !== avatarGen) { return; }
             pendingAvatar = dataUrl;
             renderKeepingEdits();
             say("Photo ready. Save to apply it.");
         } catch (error) {
-            toast(error.message, "error");
+            if (gen === avatarGen) { toast(error.message, "error"); }
+        } finally {
+            if (gen === avatarGen) { avatarProcessing = false; }
         }
     });
 
@@ -3752,7 +4001,7 @@ if (trackingApp) {
             '<div class="track-head">' +
                 (thumbSrc
                     ? '<img class="track-thumb" src="' + escapeHtml(thumbSrc) +
-                      '" alt="' + escapeHtml(r.post_title) + '" loading="lazy">'
+                      '" alt="' + escapeHtml(r.post_title) + '" loading="lazy" onerror="this.style.display=\'none\'">'
                     : '') +
                 '<div class="grow">' +
                     '<h2>' + escapeHtml(r.post_title) + '</h2>' +
@@ -3797,7 +4046,7 @@ if (trackingApp) {
     }
 
     async function load() {
-        requests = (await api("/me/requests")) || [];
+        requests = (await api("/me/requests?limit=200")) || [];
         render();
     }
 
