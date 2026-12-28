@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Chat with people about items you want to borrow or lend">
+
+    <title>Messages | ShareKart</title>
+
+    <!-- CSS -->
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/home.css">
+    <link rel="stylesheet" href="css/pages.css">
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest" defer></script>
+
+    <!-- JavaScript -->
+    <script src="js/script.js" defer></script>
+</head>
+
+<body class="messages-page">
+
+    <header class="topbar">
+
+        <a class="logo" href="index.html">ShareKart</a>
+
+        <div class="search">
+            <i data-lucide="search"></i>
+            <input
+                type="search"
+                id="searchInput"
+                placeholder="Search conversations"
+                aria-label="Search conversations"
+            >
+        </div>
+
+        <div class="topbar-actions">
+            <!-- TODO: point this to post.html once that page exists -->
+            <a class="post-button" href="#">
+                <i data-lucide="plus"></i>
+                <span>Post</span>
+            </a>
+            <a class="icon-button" href="#" aria-label="Notifications">
+                <i data-lucide="bell"></i>
+            </a>
+            <div class="user-menu">
+    <button type="button" class="avatar avatar-lg" id="userMenuButton"
+            aria-label="Your account" aria-haspopup="true" aria-expanded="false">U</button>
+    <div class="menu-panel" id="userMenuPanel" hidden>
+        <p class="menu-name" id="menuName"></p>
+        <p class="menu-email" id="menuEmail"></p>
+        <a href="profile.html">My profile</a>
+        <a href="login.html">Sign out</a>
+    </div>
+</div>
+        </div>
+
+    </header>
+
+    <div class="chat-layout" id="chatApp">
+
+        <!-- Conversation list -->
+        <aside class="chat-list" aria-label="Conversations">
+            <div class="chat-list-head">
+                <h1>Messages</h1>
+            </div>
+            <div id="conversations"></div>
+            <p id="noConversations" class="empty-state" hidden>No conversations found.</p>
+        </aside>
+
+        <!-- Open conversation -->
+        <section class="chat-thread" aria-label="Conversation">
+
+            <div class="thread-empty" id="threadEmpty">
+                Select a conversation to start chatting
+            </div>
+
+            <div class="thread-body" id="threadBody" hidden>
+
+                <header class="thread-head">
+                    <button type="button" class="icon-button" id="chatBack" aria-label="Back to conversations">
+                        <i data-lucide="arrow-left"></i>
+                    </button>
+                    <span class="avatar avatar-lg" id="threadAvatar"></span>
+                    <div>
+                        <strong id="threadName"></strong>
+                        <p class="note" id="threadAbout"></p>
+                    </div>
+                </header>
+
+                <div class="thread-context" id="threadContext"></div>
+
+                <div class="thread-messages" id="threadMessages" aria-live="polite"></div>
+
+                <form class="thread-form" id="chatForm">
+                    <input
+                        type="text"
+                        id="chatInput"
+                        placeholder="Write a message"
+                        aria-label="Write a message"
+                        autocomplete="off"
+                    >
+                    <button type="submit" class="post-button">Send</button>
+                </form>
+
+            </div>
+
+        </section>
+
+    </div>
+
+    <nav class="bottom-nav" aria-label="Main">
+        <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+        <a href="messages.html" class="active"><i data-lucide="message-circle"></i><span>Messages</span></a>
+        <a href="#" class="bottom-post" aria-label="Create a post"><i data-lucide="plus"></i></a>
+        <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+        <a href="profile.html"><i data-lucide="user"></i><span>Profile</span></a>
+    </nav>
+
+</body>
+</html>

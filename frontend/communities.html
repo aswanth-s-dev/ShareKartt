@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Find and join your college, hostel or neighborhood community">
+
+    <title>Communities | ShareKart</title>
+
+    <!-- CSS -->
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/home.css">
+    <link rel="stylesheet" href="css/pages.css">
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest" defer></script>
+
+    <!-- JavaScript -->
+    <script src="js/script.js" defer></script>
+</head>
+
+<body class="communities-page">
+
+    <header class="topbar">
+
+        <a class="logo" href="index.html">ShareKart</a>
+
+        <div class="search">
+            <i data-lucide="search"></i>
+            <input
+                type="search"
+                id="searchInput"
+                placeholder="Search communities, e.g. XYZ College"
+                aria-label="Search communities"
+            >
+        </div>
+
+        <div class="topbar-actions">
+            <!-- TODO: point this to post.html once that page exists -->
+            <a class="post-button" href="#">
+                <i data-lucide="plus"></i>
+                <span>Post</span>
+            </a>
+            <a class="icon-button" href="#" aria-label="Notifications">
+                <i data-lucide="bell"></i>
+            </a>
+            <div class="user-menu">
+    <button type="button" class="avatar avatar-lg" id="userMenuButton"
+            aria-label="Your account" aria-haspopup="true" aria-expanded="false">U</button>
+    <div class="menu-panel" id="userMenuPanel" hidden>
+        <p class="menu-name" id="menuName"></p>
+        <p class="menu-email" id="menuEmail"></p>
+        <a href="profile.html">My profile</a>
+        <a href="login.html">Sign out</a>
+    </div>
+</div>
+        </div>
+
+    </header>
+
+    <div class="layout">
+
+        <aside class="sidebar">
+
+            <nav class="filters" aria-label="Community lists">
+
+                <button type="button" class="filter active" data-ctab="mine" aria-pressed="true">
+                    <i data-lucide="users"></i>
+                    <span>Your communities</span>
+                </button>
+
+                <button type="button" class="filter" data-ctab="discover" aria-pressed="false">
+                    <i data-lucide="compass"></i>
+                    <span>Discover</span>
+                </button>
+
+            </nav>
+
+            <nav class="account-links" aria-label="Menu">
+                <p class="sidebar-title">Menu</p>
+                <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+                <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+                <a href="#"><i data-lucide="package"></i><span>My posts</span></a>
+                <a href="profile.html"><i data-lucide="user"></i><span>My profile</span></a>
+            </nav>
+
+        </aside>
+
+        <main class="content" id="communityApp">
+
+            <!-- View 1: list of communities -->
+            <section id="communityList">
+
+                <div class="content-head">
+                    <h1>Communities</h1>
+                    <p id="resultCount" aria-live="polite"></p>
+                </div>
+
+                <p class="content-sub">
+                    Join your college, hostel or neighborhood to share items and post requests with its members.
+                </p>
+
+                <div id="communityGrid" class="community-grid"></div>
+
+                <p id="communityEmpty" class="empty-state" hidden>
+                    No communities found. Try the Discover tab or another name.
+                </p>
+
+            </section>
+
+            <!-- View 2: one community (built by script.js) -->
+            <section id="communityDetail" hidden></section>
+
+        </main>
+
+    </div>
+
+    <nav class="bottom-nav" aria-label="Main">
+        <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+        <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+        <a href="#" class="bottom-post" aria-label="Create a post"><i data-lucide="plus"></i></a>
+        <a href="communities.html" class="active"><i data-lucide="users"></i><span>Communities</span></a>
+        <a href="profile.html"><i data-lucide="user"></i><span>Profile</span></a>
+    </nav>
+
+</body>
+</html>

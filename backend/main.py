@@ -1,0 +1,816 @@
+from fastapi import FastAPI, Depends, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import text, func, or_
+from sqlalchemy.orm import Session
+import jwt
+
+import models
+import schemas
+import security
+from database import engine, Base, get_db
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:5500",
+     "http://localhost:5500", 
+     "https://borrowhub-1-pqsc.onrender.com"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/")
+def home():
+    return {"message": "BorrowHub is running"}
+
+@app.get("/about")
+def about():
+    return {"name": "BorrowHub", "description": "Community item sharing"}
+@app.get("/db-check")
+def db_check():
+    with engine.connect() as conn:
+        result = conn.execute(text("SELECT 1"))
+        return {"database": "connected", "result": result.scalar()}
+
+@app.post("/auth/register", response_model=schemas.UserOut, status_code=201)
+def register(user: schemas.UserCreate, db: Session = Depends(get_db)):
+    email = user.email.lower()
+
+    existing = db.query(models.User).filter(models.User.email == email).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Email already registered")
+
+    new_user = models.User(
+        name=user.name.strip(),
+        email=email,
+        password_hash=security.hash_password(user.password),
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    return new_user
+
+@app.post("/auth/login", response_model=schemas.Token)
+def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(models.User).filter(models.User.email == data.email.lower()).first()
+    if not user or not security.verify_password(data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {"access_token": security.create_access_token(user.id), "token_type": "bearer"}
+
+bearer = HTTPBearer()
+
+def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
+                     db: Session = Depends(get_db)):
+    try:
+        payload = jwt.decode(creds.credentials, security.SECRET_KEY,
+                             algorithms=[security.ALGORITHM])
+        user_id = int(payload["sub"])
+    except (jwt.PyJWTError, KeyError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    user = db.get(models.User, user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+def post_to_dict(p, viewer=None, db=None):
+    data = {
+        "id": p.id,
+        "kind": p.kind,
+        "title": p.title,
+        "description": p.description,
+        "terms": p.terms,
+        "price": float(p.price) if p.price is not None else None,
+        "status": p.status,
+        "created_at": p.created_at,
+        "author_name": p.author.name,
+        "author_id": p.author_id,
+        "community_id": p.community_id,
+        "is_mine": False,
+        "offer_count": 0,
+        "i_offered": False,
+        "i_requested": False,
+    }
+    # Extra facts that depend on WHO is looking at the post
+    if viewer is not None and db is not None:
+        data["is_mine"] = p.author_id == viewer.id
+        if p.kind == "request":
+            data["offer_count"] = db.query(models.HelpOffer).filter(
+                models.HelpOffer.post_id == p.id).count()
+            data["i_offered"] = db.query(models.HelpOffer).filter(
+                models.HelpOffer.post_id == p.id,
+                models.HelpOffer.helper_id == viewer.id).first() is not None
+        else:
+            data["i_requested"] = db.query(models.BorrowRequest).filter(
+                models.BorrowRequest.post_id == p.id,
+                models.BorrowRequest.requester_id == viewer.id,
+                models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+            ).first() is not None
+    return data
+
+@app.post("/posts", response_model=schemas.PostOut, status_code=201)
+def create_post(data: schemas.PostCreate,
+                db: Session = Depends(get_db),
+                current_user: models.User = Depends(get_current_user)):
+    if data.terms == "rent" and data.price is None:
+        raise HTTPException(status_code=422, detail="Rentals need a price")
+
+    post = models.Post(
+        author_id=current_user.id,
+        kind="offer",
+        terms=data.terms,
+        title=data.title.strip(),
+        description=data.description,
+        price=data.price if data.terms == "rent" else None,
+    )
+    db.add(post)
+    db.commit()
+    db.refresh(post)
+    return post_to_dict(post, current_user, db)
+
+@app.get("/posts", response_model=list[schemas.PostOut])
+def list_posts(terms: str | None = None,
+               q: str | None = None,
+               db: Session = Depends(get_db),
+               current_user: models.User = Depends(get_current_user)):
+    query = db.query(models.Post).filter(
+        models.Post.community_id.is_(None),
+        models.Post.status == "open",
+    )
+    if terms:
+        query = query.filter(models.Post.terms == terms)
+    if q:
+        query = query.filter(models.Post.title.ilike(f"%{q}%"))
+
+    posts = query.order_by(models.Post.created_at.desc()).limit(50).all()
+    return [post_to_dict(p, current_user, db) for p in posts]
+
+@app.get("/me", response_model=schemas.UserOut)
+def me(current_user: models.User = Depends(get_current_user)):
+    return current_user
+
+def community_to_dict(c, member_count, my_status, my_role):
+    return {
+        "id": c.id,
+        "name": c.name,
+        "kind": c.kind,
+        "description": c.description,
+        "join_mode": c.join_mode,
+        "member_count": member_count,
+        "my_status": my_status,
+        "my_role": my_role,
+    }
+
+@app.post("/communities", response_model=schemas.CommunityOut, status_code=201)
+def create_community(data: schemas.CommunityCreate,
+                     db: Session = Depends(get_db),
+                     current_user: models.User = Depends(get_current_user)):
+    name = data.name.strip()
+
+    exists = db.query(models.Community).filter(
+        func.lower(models.Community.name) == name.lower()
+    ).first()
+    if exists:
+        raise HTTPException(status_code=409, detail="A community with this name already exists")
+
+    community = models.Community(
+        name=name,
+        kind=data.kind,
+        description=data.description,
+        join_mode=data.join_mode,
+    )
+    db.add(community)
+    db.flush()
+
+    db.add(models.CommunityMember(
+        user_id=current_user.id,
+        community_id=community.id,
+        role="admin",
+        status="active",
+    ))
+    db.commit()
+    db.refresh(community)
+    return community_to_dict(community, 1, "active", "admin")
+
+@app.get("/communities", response_model=list[schemas.CommunityOut])
+def list_communities(q: str | None = None,
+                     mine: bool = False,
+                     db: Session = Depends(get_db),
+                     current_user: models.User = Depends(get_current_user)):
+    query = db.query(models.Community)
+    if q:
+        query = query.filter(models.Community.name.ilike(f"%{q}%"))
+    communities = query.order_by(models.Community.name).limit(50).all()
+
+    result = []
+    for c in communities:
+        member_count = db.query(models.CommunityMember).filter(
+            models.CommunityMember.community_id == c.id,
+            models.CommunityMember.status == "active",
+        ).count()
+
+        my_row = db.query(models.CommunityMember).filter(
+            models.CommunityMember.community_id == c.id,
+            models.CommunityMember.user_id == current_user.id,
+        ).first()
+
+        result.append(community_to_dict(
+            c,
+            member_count,
+            my_row.status if my_row else None,
+            my_row.role if my_row else None,
+        ))
+
+    if mine:
+        result = [r for r in result if r["my_status"] == "active"]
+
+    return result
+
+
+# ---------------------------------------------------------
+# Membership helpers: "is this person in the community?"
+# ---------------------------------------------------------
+
+def get_membership(db, user_id, community_id):
+    return db.query(models.CommunityMember).filter(
+        models.CommunityMember.user_id == user_id,
+        models.CommunityMember.community_id == community_id,
+    ).first()
+
+
+def require_active_member(db, user, community_id):
+    m = get_membership(db, user.id, community_id)
+    if not m or m.status != "active":
+        raise HTTPException(status_code=403, detail="Join this community first")
+    return m
+
+
+def require_admin(db, user, community_id):
+    m = require_active_member(db, user, community_id)
+    if m.role != "admin":
+        raise HTTPException(status_code=403, detail="Admins only")
+    return m
+
+
+# ---------------------------------------------------------
+# Join a community (instantly, or as a pending request)
+# ---------------------------------------------------------
+
+@app.post("/communities/{community_id}/join")
+def join_community(community_id: int,
+                   db: Session = Depends(get_db),
+                   current_user: models.User = Depends(get_current_user)):
+    community = db.get(models.Community, community_id)
+    if not community:
+        raise HTTPException(status_code=404, detail="Community not found")
+    if get_membership(db, current_user.id, community_id):
+        raise HTTPException(status_code=409, detail="You already joined or requested this community")
+
+    status = "active" if community.join_mode == "open" else "pending"
+    db.add(models.CommunityMember(
+        user_id=current_user.id, community_id=community_id,
+        role="member", status=status))
+    db.commit()
+    return {"status": status}
+
+
+# ---------------------------------------------------------
+# Admin: see and decide join requests
+# ---------------------------------------------------------
+
+@app.get("/communities/{community_id}/requests")
+def list_join_requests(community_id: int,
+                       db: Session = Depends(get_db),
+                       current_user: models.User = Depends(get_current_user)):
+    require_admin(db, current_user, community_id)
+    rows = (db.query(models.CommunityMember, models.User)
+              .join(models.User, models.User.id == models.CommunityMember.user_id)
+              .filter(models.CommunityMember.community_id == community_id,
+                      models.CommunityMember.status == "pending")
+              .all())
+    return [{"user_id": u.id, "name": u.name, "email": u.email} for m, u in rows]
+
+
+@app.patch("/communities/{community_id}/requests/{user_id}")
+def decide_join_request(community_id: int, user_id: int,
+                        data: schemas.RequestDecision,
+                        db: Session = Depends(get_db),
+                        current_user: models.User = Depends(get_current_user)):
+    require_admin(db, current_user, community_id)
+    row = get_membership(db, user_id, community_id)
+    if not row or row.status != "pending":
+        raise HTTPException(status_code=404, detail="No pending request from this user")
+
+    if data.action == "approve":
+        row.status = "active"
+    else:
+        db.delete(row)
+    db.commit()
+    return {"result": data.action}
+
+
+# ---------------------------------------------------------
+# Posts inside a community (members only)
+# ---------------------------------------------------------
+
+@app.post("/communities/{community_id}/posts", response_model=schemas.PostOut, status_code=201)
+def create_community_post(community_id: int,
+                          data: schemas.CommunityPostCreate,
+                          db: Session = Depends(get_db),
+                          current_user: models.User = Depends(get_current_user)):
+    require_active_member(db, current_user, community_id)
+
+    if data.kind == "offer" and data.terms is None:
+        raise HTTPException(status_code=422, detail="Offers need terms: lend, rent or giveaway")
+    if data.kind == "offer" and data.terms == "rent" and data.price is None:
+        raise HTTPException(status_code=422, detail="Rentals need a price")
+
+    post = models.Post(
+        author_id=current_user.id,
+        community_id=community_id,
+        kind=data.kind,
+        terms=data.terms if data.kind == "offer" else None,
+        title=data.title.strip(),
+        description=data.description,
+        price=data.price if data.terms == "rent" else None,
+    )
+    db.add(post)
+    db.commit()
+    db.refresh(post)
+    return post_to_dict(post, current_user, db)
+
+
+@app.get("/communities/{community_id}/posts", response_model=list[schemas.PostOut])
+def list_community_posts(community_id: int,
+                         kind: str | None = None,
+                         db: Session = Depends(get_db),
+                         current_user: models.User = Depends(get_current_user)):
+    require_active_member(db, current_user, community_id)
+    query = db.query(models.Post).filter(
+        models.Post.community_id == community_id,
+        models.Post.status == "open",
+    )
+    if kind:
+        query = query.filter(models.Post.kind == kind)
+    posts = query.order_by(models.Post.created_at.desc()).limit(50).all()
+    return [post_to_dict(p, current_user, db) for p in posts]
+
+# ---------------------------------------------------------
+# Borrow requests
+# ---------------------------------------------------------
+
+# action -> (who may do it, stages it is allowed from, stage it moves to)
+TRANSITIONS = {
+    "approve":  ("owner",     ("pending",),            "approved"),
+    "decline":  ("owner",     ("pending",),            "declined"),
+    "cancel":   ("requester", ("pending", "approved"), "cancelled"),
+    "handover": ("owner",     ("approved",),           "active"),
+    "return":   ("owner",     ("active",),             "returned"),
+}
+
+
+def request_to_dict(r, viewer):
+    i_am_owner = r.post.author_id == viewer.id
+    other = r.requester if i_am_owner else r.post.author
+    return {
+        "id": r.id,
+        "post_id": r.post_id,
+        "post_title": r.post.title,
+        "terms": r.post.terms,
+        "status": r.status,
+        "message": r.message,
+        "other_name": other.name,
+        "i_am_owner": i_am_owner,
+        "created_at": r.created_at,
+    }
+
+
+def update_post_status(req, post):
+    # keep the item's own status in step with its request
+    if req.status == "approved":
+        post.status = "reserved"
+    elif req.status == "active":
+        post.status = "given" if post.terms == "giveaway" else "lent"
+    elif req.status == "returned":
+        post.status = "open"
+    elif req.status in ("cancelled", "declined") and post.status == "reserved":
+        post.status = "open"
+
+
+@app.post("/posts/{post_id}/requests", response_model=schemas.BorrowRequestOut, status_code=201)
+def request_item(post_id: int,
+                 data: schemas.BorrowRequestCreate,
+                 db: Session = Depends(get_db),
+                 current_user: models.User = Depends(get_current_user)):
+    post = db.get(models.Post, post_id)
+    if not post or post.kind != "offer":
+        raise HTTPException(status_code=404, detail="Offer not found")
+    if post.author_id == current_user.id:
+        raise HTTPException(status_code=400, detail="You cannot request your own item")
+    if post.community_id is not None:
+        require_active_member(db, current_user, post.community_id)
+    if post.status != "open":
+        raise HTTPException(status_code=409, detail="This item is not available right now")
+
+    already = db.query(models.BorrowRequest).filter(
+        models.BorrowRequest.post_id == post.id,
+        models.BorrowRequest.requester_id == current_user.id,
+        models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+    ).first()
+    if already:
+        raise HTTPException(status_code=409, detail="You already have an open request for this item")
+
+    req = models.BorrowRequest(post_id=post.id, requester_id=current_user.id, message=data.message)
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+    return request_to_dict(req, current_user)
+
+
+@app.get("/me/requests", response_model=list[schemas.BorrowRequestOut])
+def my_requests(db: Session = Depends(get_db),
+                current_user: models.User = Depends(get_current_user)):
+    rows = (db.query(models.BorrowRequest)
+              .join(models.Post, models.Post.id == models.BorrowRequest.post_id)
+              .filter(or_(models.BorrowRequest.requester_id == current_user.id,
+                          models.Post.author_id == current_user.id))
+              .order_by(models.BorrowRequest.created_at.desc())
+              .limit(100)
+              .all())
+    return [request_to_dict(r, current_user) for r in rows]
+
+
+@app.patch("/requests/{request_id}", response_model=schemas.BorrowRequestOut)
+def act_on_request(request_id: int,
+                   data: schemas.BorrowAction,
+                   db: Session = Depends(get_db),
+                   current_user: models.User = Depends(get_current_user)):
+    req = db.get(models.BorrowRequest, request_id)
+    if not req:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    post = req.post
+    is_owner = post.author_id == current_user.id
+    is_requester = req.requester_id == current_user.id
+    if not (is_owner or is_requester):
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    who, allowed_from, new_status = TRANSITIONS[data.action]
+
+    if (who == "owner" and not is_owner) or (who == "requester" and not is_requester):
+        raise HTTPException(status_code=403, detail="You are not allowed to do this")
+    if req.status not in allowed_from:
+        raise HTTPException(status_code=409, detail=f"Cannot {data.action} a request that is {req.status}")
+    if data.action == "approve" and post.status != "open":
+        raise HTTPException(status_code=409, detail="This item is no longer available")
+    if data.action == "return" and post.terms == "giveaway":
+        raise HTTPException(status_code=409, detail="Giveaways are not returned")
+
+    req.status = new_status
+    update_post_status(req, post)
+    db.commit()
+    db.refresh(req)
+    return request_to_dict(req, current_user)
+
+
+# ---------------------------------------------------------
+# Offer help on a request post
+# ---------------------------------------------------------
+
+def offer_to_dict(o):
+    return {
+        "id": o.id,
+        "post_id": o.post_id,
+        "helper_name": o.helper.name,
+        "message": o.message,
+        "created_at": o.created_at,
+    }
+
+
+@app.post("/posts/{post_id}/offers", response_model=schemas.HelpOfferOut, status_code=201)
+def offer_help(post_id: int,
+               data: schemas.HelpOfferCreate,
+               db: Session = Depends(get_db),
+               current_user: models.User = Depends(get_current_user)):
+    post = db.get(models.Post, post_id)
+    if not post or post.kind != "request":
+        raise HTTPException(status_code=404, detail="Request not found")
+    if post.author_id == current_user.id:
+        raise HTTPException(status_code=400, detail="You cannot offer help on your own request")
+    if post.community_id is not None:
+        require_active_member(db, current_user, post.community_id)
+    if post.status != "open":
+        raise HTTPException(status_code=409, detail="This request is closed")
+
+    already = db.query(models.HelpOffer).filter(
+        models.HelpOffer.post_id == post.id,
+        models.HelpOffer.helper_id == current_user.id,
+    ).first()
+    if already:
+        raise HTTPException(status_code=409, detail="You already offered help on this request")
+
+    offer = models.HelpOffer(post_id=post.id, helper_id=current_user.id,
+                             message=(data.message or "").strip() or None)
+    db.add(offer)
+    db.commit()
+    db.refresh(offer)
+    return offer_to_dict(offer)
+
+
+@app.get("/posts/{post_id}/offers", response_model=list[schemas.HelpOfferOut])
+def list_offers(post_id: int,
+                db: Session = Depends(get_db),
+                current_user: models.User = Depends(get_current_user)):
+    post = db.get(models.Post, post_id)
+    if not post or post.kind != "request":
+        raise HTTPException(status_code=404, detail="Request not found")
+    # Only the person who asked can see who offered
+    if post.author_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only the person who asked can see the offers")
+    offers = (db.query(models.HelpOffer)
+                .filter(models.HelpOffer.post_id == post.id)
+                .order_by(models.HelpOffer.created_at.desc())
+                .all())
+    return [offer_to_dict(o) for o in offers]
+
+
+# ---------------------------------------------------------
+# Delete a post (the author, or the community admin)
+# ---------------------------------------------------------
+
+@app.delete("/posts/{post_id}", status_code=204)
+def delete_post(post_id: int,
+                db: Session = Depends(get_db),
+                current_user: models.User = Depends(get_current_user)):
+    post = db.get(models.Post, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    is_author = post.author_id == current_user.id
+    is_admin = False
+    if post.community_id is not None:
+        m = get_membership(db, current_user.id, post.community_id)
+        is_admin = bool(m and m.status == "active" and m.role == "admin")
+    if not (is_author or is_admin):
+        raise HTTPException(status_code=403, detail="You can only delete your own posts")
+
+    # Do not delete an item that is promised or currently with someone
+    busy = db.query(models.BorrowRequest).filter(
+        models.BorrowRequest.post_id == post.id,
+        models.BorrowRequest.status.in_(["approved", "active"]),
+    ).first()
+    if busy:
+        raise HTTPException(status_code=409,
+                            detail="This item is reserved or lent out. Finish or cancel that first.")
+
+    # Remove things that point at this post, then the post itself
+    # (chat messages first, because they point at requests and offers)
+    request_ids = [row[0] for row in db.query(models.BorrowRequest.id)
+                                       .filter(models.BorrowRequest.post_id == post.id).all()]
+    if request_ids:
+        db.query(models.Message).filter(
+            models.Message.request_id.in_(request_ids)
+        ).delete(synchronize_session=False)
+
+    offer_ids = [row[0] for row in db.query(models.HelpOffer.id)
+                                     .filter(models.HelpOffer.post_id == post.id).all()]
+    if offer_ids:
+        db.query(models.OfferMessage).filter(
+            models.OfferMessage.offer_id.in_(offer_ids)
+        ).delete(synchronize_session=False)
+
+    db.query(models.HelpOffer).filter(models.HelpOffer.post_id == post.id).delete()
+    db.query(models.BorrowRequest).filter(models.BorrowRequest.post_id == post.id).delete()
+    db.delete(post)
+    db.commit()
+    return Response(status_code=204)
+
+
+# ---------------------------------------------------------
+# Messages (one conversation per borrow request)
+# ---------------------------------------------------------
+
+def get_request_for_participant(db, request_id, user):
+    req = db.get(models.BorrowRequest, request_id)
+    if not req or user.id not in (req.requester_id, req.post.author_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return req
+
+
+def message_to_dict(m, viewer):
+    return {
+        "id": m.id,
+        "body": m.body,
+        "sender_name": m.sender.name,
+        "mine": m.sender_id == viewer.id,
+        "created_at": m.created_at,
+    }
+
+
+@app.get("/requests/{request_id}/messages", response_model=list[schemas.MessageOut])
+def list_messages(request_id: int,
+                  db: Session = Depends(get_db),
+                  current_user: models.User = Depends(get_current_user)):
+    req = get_request_for_participant(db, request_id, current_user)
+    rows = (db.query(models.Message)
+              .filter(models.Message.request_id == req.id)
+              .order_by(models.Message.created_at, models.Message.id)
+              .limit(200)
+              .all())
+    return [message_to_dict(m, current_user) for m in rows]
+
+
+@app.post("/requests/{request_id}/messages", response_model=schemas.MessageOut, status_code=201)
+def send_message(request_id: int,
+                 data: schemas.MessageCreate,
+                 db: Session = Depends(get_db),
+                 current_user: models.User = Depends(get_current_user)):
+    req = get_request_for_participant(db, request_id, current_user)
+
+    body = data.body.strip()
+    if not body:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+
+    message = models.Message(request_id=req.id, sender_id=current_user.id, body=body)
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    return message_to_dict(message, current_user)
+
+
+# ---------------------------------------------------------
+# Chats about help offers (one conversation per offer)
+# ---------------------------------------------------------
+
+def offer_thread_to_dict(o, viewer):
+    i_am_asker = o.post.author_id == viewer.id
+    other = o.helper if i_am_asker else o.post.author
+    return {
+        "id": o.id,
+        "post_id": o.post_id,
+        "post_title": o.post.title,
+        "other_name": other.name,
+        "i_am_asker": i_am_asker,
+        "message": o.message,
+        "created_at": o.created_at,
+    }
+
+
+def get_offer_for_participant(db, offer_id, user):
+    offer = db.get(models.HelpOffer, offer_id)
+    if not offer or user.id not in (offer.helper_id, offer.post.author_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return offer
+
+
+@app.get("/me/offers", response_model=list[schemas.OfferThreadOut])
+def my_offers(db: Session = Depends(get_db),
+              current_user: models.User = Depends(get_current_user)):
+    rows = (db.query(models.HelpOffer)
+              .join(models.Post, models.Post.id == models.HelpOffer.post_id)
+              .filter(or_(models.HelpOffer.helper_id == current_user.id,
+                          models.Post.author_id == current_user.id))
+              .order_by(models.HelpOffer.created_at.desc())
+              .limit(100)
+              .all())
+    return [offer_thread_to_dict(o, current_user) for o in rows]
+
+
+@app.get("/offers/{offer_id}/messages", response_model=list[schemas.MessageOut])
+def list_offer_messages(offer_id: int,
+                        db: Session = Depends(get_db),
+                        current_user: models.User = Depends(get_current_user)):
+    offer = get_offer_for_participant(db, offer_id, current_user)
+    rows = (db.query(models.OfferMessage)
+              .filter(models.OfferMessage.offer_id == offer.id)
+              .order_by(models.OfferMessage.created_at, models.OfferMessage.id)
+              .limit(200)
+              .all())
+    return [message_to_dict(m, current_user) for m in rows]
+
+
+@app.post("/offers/{offer_id}/messages", response_model=schemas.MessageOut, status_code=201)
+def send_offer_message(offer_id: int,
+                       data: schemas.MessageCreate,
+                       db: Session = Depends(get_db),
+                       current_user: models.User = Depends(get_current_user)):
+    offer = get_offer_for_participant(db, offer_id, current_user)
+
+    body = data.body.strip()
+    if not body:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+
+    message = models.OfferMessage(offer_id=offer.id, sender_id=current_user.id, body=body)
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    return message_to_dict(message, current_user)
+
+
+# ---------------------------------------------------------
+# Profiles and community members
+# ---------------------------------------------------------
+
+def profile_to_dict(user, viewer, db):
+    profile = db.get(models.UserProfile, user.id)
+
+    posts_count = db.query(models.Post).filter(
+        models.Post.author_id == user.id,
+        models.Post.community_id.is_(None),
+        models.Post.status == "open",
+    ).count()
+
+    lent_count = (db.query(models.BorrowRequest)
+                    .join(models.Post, models.Post.id == models.BorrowRequest.post_id)
+                    .filter(models.Post.author_id == user.id,
+                            models.BorrowRequest.status.in_(["active", "returned"]))
+                    .count())
+
+    borrowed_count = db.query(models.BorrowRequest).filter(
+        models.BorrowRequest.requester_id == user.id,
+        models.BorrowRequest.status.in_(["active", "returned"]),
+    ).count()
+
+    is_me = user.id == viewer.id
+    return {
+        "id": user.id,
+        "name": user.name,
+        "bio": profile.bio if profile else None,
+        "location": profile.location if profile else None,
+        "member_since": user.created_at,
+        "is_me": is_me,
+        "email": user.email if is_me else None,
+        "posts_count": posts_count,
+        "lent_count": lent_count,
+        "borrowed_count": borrowed_count,
+    }
+
+
+@app.get("/users/{user_id}", response_model=schemas.ProfileOut)
+def get_profile(user_id: int,
+                db: Session = Depends(get_db),
+                current_user: models.User = Depends(get_current_user)):
+    user = db.get(models.User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return profile_to_dict(user, current_user, db)
+
+
+@app.patch("/me/profile", response_model=schemas.ProfileOut)
+def update_profile(data: schemas.ProfileUpdate,
+                   db: Session = Depends(get_db),
+                   current_user: models.User = Depends(get_current_user)):
+    name = data.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Name cannot be empty")
+
+    current_user.name = name
+
+    profile = db.get(models.UserProfile, current_user.id)
+    if not profile:
+        profile = models.UserProfile(user_id=current_user.id)
+        db.add(profile)
+
+    profile.bio = (data.bio or "").strip() or None
+    profile.location = (data.location or "").strip() or None
+
+    db.commit()
+    db.refresh(current_user)
+    return profile_to_dict(current_user, current_user, db)
+
+
+@app.get("/users/{user_id}/posts", response_model=list[schemas.PostOut])
+def user_posts(user_id: int,
+               db: Session = Depends(get_db),
+               current_user: models.User = Depends(get_current_user)):
+    posts = (db.query(models.Post)
+               .filter(models.Post.author_id == user_id,
+                       models.Post.community_id.is_(None),
+                       models.Post.status == "open")
+               .order_by(models.Post.created_at.desc())
+               .limit(50)
+               .all())
+    return [post_to_dict(p, current_user, db) for p in posts]
+
+
+@app.get("/communities/{community_id}/members", response_model=list[schemas.MemberOut])
+def list_members(community_id: int,
+                 db: Session = Depends(get_db),
+                 current_user: models.User = Depends(get_current_user)):
+    require_active_member(db, current_user, community_id)
+    rows = (db.query(models.CommunityMember, models.User)
+              .join(models.User, models.User.id == models.CommunityMember.user_id)
+              .filter(models.CommunityMember.community_id == community_id,
+                      models.CommunityMember.status == "active")
+              .order_by(models.CommunityMember.role, models.User.name)
+              .all())
+    return [{
+        "user_id": u.id,
+        "name": u.name,
+        "role": m.role,
+        "joined_at": m.joined_at,
+        "is_me": u.id == current_user.id,
+    } for m, u in rows]

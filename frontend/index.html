@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Borrow, rent and get free items shared by people around you">
+
+    <title>Home | ShareKart</title>
+
+    <!-- CSS (style.css = shared design system, home.css = this page) -->
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/home.css">
+    <link rel="stylesheet" href="css/pages.css">
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest" defer></script>
+
+    <!-- JavaScript -->
+    <script src="js/script.js" defer></script>
+</head>
+
+<body class="home-page">
+
+    <!-- =========================
+         TOP BAR
+    ========================= -->
+    <header class="topbar">
+
+        <a class="logo" href="index.html">ShareKart</a>
+
+        <div class="search">
+            <i data-lucide="search"></i>
+            <input
+                type="search"
+                id="searchInput"
+                placeholder="Search items, e.g. camera, textbook, drill"
+                aria-label="Search items"
+            >
+        </div>
+
+        <div class="topbar-actions">
+            <!-- TODO: point this to post.html once that page exists -->
+            <a class="post-button" href="#">
+                <i data-lucide="plus"></i>
+                <span>Post</span>
+            </a>
+            <a class="icon-button" href="#" aria-label="Notifications">
+                <i data-lucide="bell"></i>
+            </a>
+            <div class="user-menu">
+    <button type="button" class="avatar avatar-lg" id="userMenuButton"
+            aria-label="Your account" aria-haspopup="true" aria-expanded="false">U</button>
+    <div class="menu-panel" id="userMenuPanel" hidden>
+        <p class="menu-name" id="menuName"></p>
+        <p class="menu-email" id="menuEmail"></p>
+        <a href="profile.html">My profile</a>
+        <a href="login.html">Sign out</a>
+    </div>
+</div>
+        </div>
+
+    </header>
+
+
+    <!-- =========================
+         PAGE LAYOUT
+    ========================= -->
+    <div class="layout">
+
+        <!-- Sidebar on PC, horizontal chips on mobile -->
+        <aside class="sidebar">
+
+            <nav class="filters" aria-label="Filter items by type">
+
+                <button type="button" class="filter active" data-filter="all" aria-pressed="true">
+                    <i data-lucide="layout-grid"></i>
+                    <span>All</span>
+                </button>
+
+                <button type="button" class="filter" data-filter="lend" aria-pressed="false">
+                    <i data-lucide="repeat"></i>
+                    <span>Lend</span>
+                </button>
+
+                <button type="button" class="filter" data-filter="rent" aria-pressed="false">
+                    <i data-lucide="tag"></i>
+                    <span>Rent</span>
+                </button>
+
+                <button type="button" class="filter" data-filter="giveaway" aria-pressed="false">
+                    <i data-lucide="gift"></i>
+                    <span>Giveaways</span>
+                </button>
+
+            </nav>
+
+            <!-- Desktop only (mobile uses the bottom bar) -->
+            <nav class="account-links" aria-label="Menu">
+                <p class="sidebar-title">Menu</p>
+                <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+                <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+                <a href="#"><i data-lucide="package"></i><span>My posts</span></a>
+                <a href="profile.html"><i data-lucide="user"></i><span>My profile</span></a>
+                <a href="login.html"><i data-lucide="log-out"></i><span>Sign out</span></a>
+            </nav>
+
+        </aside>
+
+
+        <!-- Main feed -->
+        <main class="content">
+
+            <div class="content-head">
+                <h1>Shared near you</h1>
+                <p id="resultCount" aria-live="polite"></p>
+            </div>
+
+            <p class="content-sub">
+                Items people have chosen to share with everyone. Requests stay inside your communities.
+            </p>
+
+            <!-- Cards are created by js/script.js from the "posts" list -->
+            <section id="feed" class="feed" aria-label="Shared items"></section>
+
+            <p id="emptyState" class="empty-state" hidden>
+                No items match your search. Try another word or filter.
+            </p>
+
+        </main>
+
+    </div>
+
+
+    <!-- =========================
+         MOBILE BOTTOM BAR
+    ========================= -->
+    <nav class="bottom-nav" aria-label="Main">
+        <a href="index.html" class="active"><i data-lucide="house"></i><span>Home</span></a>
+        <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+        <a href="#" class="bottom-post" aria-label="Create a post"><i data-lucide="plus"></i></a>
+        <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+        <a href="profile.html"><i data-lucide="user"></i><span>Profile</span></a>
+    </nav>
+
+</body>
+</html>

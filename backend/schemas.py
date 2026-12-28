@@ -1,0 +1,149 @@
+from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from typing import Literal, Optional
+from datetime import datetime
+
+class UserCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+
+class UserOut(BaseModel):
+    id: int
+    name: str
+    email: EmailStr
+    model_config = ConfigDict(from_attributes=True)
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class PostCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=150)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    terms: Literal["lend", "rent", "giveaway"]
+    price: Optional[float] = Field(default=None, ge=0)
+
+
+class PostOut(BaseModel):
+    id: int
+    kind: str
+    title: str
+    description: Optional[str]
+    terms: Optional[str]
+    price: Optional[float]
+    status: str
+    created_at: datetime
+    author_name: str
+    author_id: int = 0
+    community_id: Optional[int] = None
+    is_mine: bool = False        # did the logged-in user write this post?
+    offer_count: int = 0         # how many people offered help (requests)
+    i_offered: bool = False      # have I already offered help? (requests)
+    i_requested: bool = False    # do I already have an open borrow request? (offers)
+
+class CommunityCreate(BaseModel):
+    name: str = Field(min_length=3, max_length=150)
+    kind: Literal["college", "hostel", "department", "club", "neighborhood"]
+    description: Optional[str] = Field(default=None, max_length=1000)
+    join_mode: Literal["open", "approval"] = "open"
+
+class CommunityOut(BaseModel):
+    id: int
+    name: str
+    kind: str
+    description: Optional[str]
+    join_mode: str
+    member_count: int
+    my_status: Optional[str]
+    my_role: Optional[str]
+
+
+class CommunityPostCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=150)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    kind: Literal["offer", "request"]
+    terms: Optional[Literal["lend", "rent", "giveaway"]] = None
+    price: Optional[float] = Field(default=None, ge=0)
+
+
+class RequestDecision(BaseModel):
+    action: Literal["approve", "decline"]
+
+class BorrowRequestCreate(BaseModel):
+    message: Optional[str] = Field(default=None, max_length=500)
+
+class BorrowAction(BaseModel):
+    action: Literal["approve", "decline", "handover", "return", "cancel"]
+
+class BorrowRequestOut(BaseModel):
+    id: int
+    post_id: int
+    post_title: str
+    terms: Optional[str]
+    status: str
+    message: Optional[str]
+    other_name: str
+    i_am_owner: bool
+    created_at: datetime
+
+
+class HelpOfferCreate(BaseModel):
+    message: Optional[str] = Field(default=None, max_length=500)
+
+class HelpOfferOut(BaseModel):
+    id: int
+    post_id: int
+    helper_name: str
+    message: Optional[str]
+    created_at: datetime
+
+class MessageCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=1000)
+
+class MessageOut(BaseModel):
+    id: int
+    body: str
+    sender_name: str
+    mine: bool
+    created_at: datetime
+
+
+class OfferThreadOut(BaseModel):
+    id: int
+    post_id: int
+    post_title: str
+    other_name: str
+    i_am_asker: bool
+    message: Optional[str]
+    created_at: datetime
+
+
+class ProfileUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    bio: Optional[str] = Field(default=None, max_length=300)
+    location: Optional[str] = Field(default=None, max_length=100)
+
+class ProfileOut(BaseModel):
+    id: int
+    name: str
+    bio: Optional[str]
+    location: Optional[str]
+    member_since: datetime
+    is_me: bool
+    email: Optional[str] = None      # only filled in on your own profile
+    posts_count: int
+    lent_count: int
+    borrowed_count: int
+
+class MemberOut(BaseModel):
+    user_id: int
+    name: str
+    role: str
+    joined_at: datetime
+    is_me: bool
