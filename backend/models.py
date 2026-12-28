@@ -35,6 +35,12 @@ class Post(Base):
     title = Column(String(150), nullable=False)
     description = Column(Text)
     price = Column(Numeric(10, 2))
+    # Optional item photo, resized in the browser and stored as data
+    # URLs (free-tier disk is ephemeral). image_thumb (~400px) rides
+    # along in list payloads; image (~900px) is fetched on demand
+    # from GET /posts/{id}/image so feeds stay light.
+    image = Column(Text)
+    image_thumb = Column(Text)
     status = Column(String(20), nullable=False, default="open")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

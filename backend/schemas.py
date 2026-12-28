@@ -49,6 +49,12 @@ class PostCreate(BaseModel):
     description: Optional[str] = Field(default=None, max_length=2000)
     terms: Literal["lend", "rent", "giveaway"]
     price: Optional[float] = Field(default=None, ge=0)
+    # Optional item photo, resized in the browser to two JPEG data
+    # URLs: image_thumb (~400px, shown on cards) and image (~900px,
+    # fetched only when the detail sheet opens). Both or neither;
+    # main.py checks decoded size and image bytes before storing.
+    image: Optional[str] = Field(default=None, max_length=600000)
+    image_thumb: Optional[str] = Field(default=None, max_length=150000)
 
 
 class PostOut(BaseModel):
@@ -62,12 +68,20 @@ class PostOut(BaseModel):
     created_at: datetime
     author_name: str
     author_avatar: Optional[str] = None
+    # Card-sized item photo (data URL) or null. The full-size image
+    # is deliberately NOT in list payloads; see GET /posts/{id}/image.
+    image_thumb: Optional[str] = None
     author_id: int = 0
     community_id: Optional[int] = None
     is_mine: bool = False        # did the logged-in user write this post?
     offer_count: int = 0         # how many people offered help (requests)
     i_offered: bool = False      # have I already offered help? (requests)
     i_requested: bool = False    # do I already have an open borrow request? (offers)
+
+class PostImageOut(BaseModel):
+    # Full-size item photo (data URL), fetched only when the detail
+    # sheet opens so list payloads stay light. Null = no photo.
+    image: Optional[str] = None
 
 class CommunityCreate(BaseModel):
     name: str = Field(min_length=3, max_length=150)
@@ -92,6 +106,8 @@ class CommunityPostCreate(BaseModel):
     kind: Literal["offer", "request"]
     terms: Optional[Literal["lend", "rent", "giveaway"]] = None
     price: Optional[float] = Field(default=None, ge=0)
+    image: Optional[str] = Field(default=None, max_length=600000)
+    image_thumb: Optional[str] = Field(default=None, max_length=150000)
 
 
 class RequestDecision(BaseModel):
@@ -111,6 +127,7 @@ class BorrowRequestOut(BaseModel):
     id: int
     post_id: int
     post_title: str
+    post_image_thumb: Optional[str] = None   # small item photo for the card
     terms: Optional[str]
     status: str
     message: Optional[str]

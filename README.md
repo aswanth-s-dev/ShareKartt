@@ -96,6 +96,30 @@ in the same column — which is exactly how Google sign-in pictures are
 stored (an `https://` URL from Google). The upload endpoint accepts
 data URLs only, never arbitrary URLs.
 
+## Item photos
+
+An offer (or community request) can carry one optional photo. The
+browser centre-crops it to 4:3 and produces two JPEGs before upload:
+a thumbnail (~400×300, shown on cards and Tracking) and a full image
+(~900×675, shown in the item detail sheet). Both are stored as data
+URLs in `posts.image_thumb` / `posts.image`, for the same reason as
+profile pictures: the free Render disk is ephemeral, and small data
+URLs in PostgreSQL survive restarts with no extra service. The API
+re-validates type, decoded size (thumbnail max 80 KB, full max
+350 KB) and magic bytes, and accepts data URLs only, never arbitrary
+URLs.
+
+Payload discipline: list endpoints return only `image_thumb`, and the
+full-image column is deferred so it is not even read from the database
+for a feed page. The detail sheet shows the thumbnail instantly, then
+fetches the full image from `GET /posts/{id}/image` (authenticated;
+community items require active membership, same as their listing) and
+caches it for the session. At ~30–100 KB per photo, even 1,000 items
+is roughly 100 MB — fine on the free database. The scale-up path is
+object storage (S3/Cloudinary) with URLs in the same columns. There
+is no image moderation yet; that is future work before any public
+launch beyond a college demo.
+
 ## Google sign-in
 
 Optional and dormant until configured: without `GOOGLE_CLIENT_ID` the
@@ -157,11 +181,12 @@ Two Render services, described in `render.yaml`:
   documents them. Don't apply it as a fresh Blueprint while they exist,
   or Render creates duplicates.
 - **Database changes:** `create_all()` creates missing tables but never
-  alters existing ones. `ensure_tracking_columns()` in `main.py` runs at
-  startup and adds the tracking columns to `borrow_requests` with
-  `ADD COLUMN IF NOT EXISTS` (PostgreSQL only, safe to re-run, no data
-  loss). Future schema changes should follow the same pattern or move to
-  Alembic.
+  alters existing ones. `ensure_tracking_columns()` and
+  `ensure_post_image_columns()` in `main.py` run at startup and add
+  newer columns (`borrow_requests` tracking fields, `posts` image
+  fields) with `ADD COLUMN IF NOT EXISTS` (PostgreSQL only, safe to
+  re-run, no data loss). Future schema changes should follow the same
+  pattern or move to Alembic.
 - **Frontend caching:** pages load `js/script.js?v=<version>`. Bump that
   version string on every page whenever `script.js` changes, or browsers
   may keep serving the old file.
@@ -206,7 +231,7 @@ Auth: `POST /auth/register`, `POST /auth/login`, `GET /auth/config`,
 | Area        | Endpoints |
 | ----------- | --------- |
 | Health      | `GET /healthz`, `GET /db-check` |
-| Posts       | `POST /posts`, `GET /posts?terms=&q=`, `DELETE /posts/{id}` |
+| Posts       | `POST /posts`, `GET /posts?terms=&q=`, `GET /posts/{id}/image`, `DELETE /posts/{id}` |
 | Communities | `POST/GET /communities`, `POST /communities/{id}/join`, `GET/PATCH /communities/{id}/requests`, `POST/GET /communities/{id}/posts`, `GET /communities/{id}/members` |
 | Requests    | `POST /posts/{id}/requests`, `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel", "duration_days": 7}` |
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
@@ -236,10 +261,12 @@ intentionally skipped. Knowing *why* matters more than ticking boxes:
   a 60-minute token in `localStorage`, with all user text HTML-escaped
   in the frontend to prevent XSS token theft. Moving to cookies is
   future work if the two are ever served from one domain.
-- **Image lazy-loading / WebP** — profile pictures exist now (resized
-  and compressed in the browser before upload, `loading="lazy"` on
-  avatar images), but there are still no item photos. If those are
-  added, proper object storage and WebP become relevant immediately.
+- **Image lazy-loading / WebP** — done in substance: profile pictures
+  and item photos are resized/compressed in the browser before upload
+  and rendered with `loading="lazy"`; item full images load only when
+  the detail sheet opens. WebP encoding and object storage are the
+  next step if photo volume ever makes data URLs in Postgres heavy.
+  Image moderation is also future work.
 - **Automated backups and rollbacks** — these are platform features
   (Neon point-in-time restore on paid plans; Render deploy history).
   Manual rollback today: in Render, open the service's Events/Deploys

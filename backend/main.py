@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import text, func, or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, defer
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 import jwt
@@ -25,25 +25,34 @@ from database import engine, Base, get_db
 Base.metadata.create_all(bind=engine)
 
 
-def ensure_tracking_columns():
-    """Add the tracking columns to an existing borrow_requests table.
+def ensure_columns(table, columns):
+    """Add missing columns to an existing table, in place.
 
     create_all() above creates tables that do not exist yet, but it never
-    changes a table that already exists. The live Neon database was created
-    before tracking, so its borrow_requests table is missing the new
-    columns. This tiny migration adds them in place (existing rows keep
-    their data; the new columns start as NULL).
+    changes a table that already exists. The live Neon database predates
+    several features, so its tables are missing newer columns. This tiny
+    migration adds them in place (existing rows keep their data; the new
+    columns start as NULL).
 
     "ADD COLUMN IF NOT EXISTS" makes it safe to run on every startup:
     once the columns exist, each statement does nothing. On SQLite (local
     dev and tests) create_all already made the full table, so we skip it.
 
     A bigger project would use Alembic for versioned migrations; this is
-    the smallest honest version of the same idea.
+    the smallest honest version of the same idea. Table/column names here
+    are fixed strings from this file, never user input.
     """
     if engine.dialect.name != "postgresql":
         return
-    columns = {
+    with engine.begin() as conn:
+        for name, sql_type in columns.items():
+            conn.execute(text(
+                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {sql_type}"
+            ))
+
+
+def ensure_tracking_columns():
+    ensure_columns("borrow_requests", {
         "approved_at": "TIMESTAMPTZ",
         "handed_over_at": "TIMESTAMPTZ",
         "due_at": "TIMESTAMPTZ",
@@ -51,15 +60,18 @@ def ensure_tracking_columns():
         "completed_at": "TIMESTAMPTZ",
         "duration_days": "INTEGER",
         "total_price": "NUMERIC(10, 2)",
-    }
-    with engine.begin() as conn:
-        for name, sql_type in columns.items():
-            conn.execute(text(
-                f"ALTER TABLE borrow_requests ADD COLUMN IF NOT EXISTS {name} {sql_type}"
-            ))
+    })
+
+
+def ensure_post_image_columns():
+    ensure_columns("posts", {
+        "image": "TEXT",
+        "image_thumb": "TEXT",
+    })
 
 
 ensure_tracking_columns()
+ensure_post_image_columns()
 
 # Google sign-in is optional: it stays dormant (button hidden, endpoint
 # returns 503) until GOOGLE_CLIENT_ID is set in the environment. The
@@ -350,10 +362,13 @@ def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
 # Google sign-in pictures arrive (an https URL from Google).
 # ---------------------------------------------------------
 
-# Decoded-size cap for an uploaded avatar. The browser sends ~15-40 KB
-# after resizing; 150 KB leaves generous headroom while stopping anyone
-# stuffing megabytes of text into the database through this endpoint.
+# Decoded-size caps for uploaded images. The browser resizes before
+# sending (avatar ~15-40 KB, item thumbnail ~10-30 KB, item full image
+# ~60-150 KB); the caps leave generous headroom while stopping anyone
+# stuffing megabytes of text into the database through these endpoints.
 AVATAR_MAX_BYTES = 150 * 1024
+ITEM_THUMB_MAX_BYTES = 80 * 1024
+ITEM_IMAGE_MAX_BYTES = 350 * 1024
 
 # First bytes of each allowed image type ("magic bytes"). Checking the
 # actual bytes -- not just the declared type -- stops a renamed
@@ -366,43 +381,71 @@ _AVATAR_MAGIC = {
 }
 
 
-def validate_avatar_data_url(value):
+def validate_image_data_url(value, label, max_bytes):
     """Return the data URL if it is a small real image, else raise 422.
 
     Only data URLs are accepted here -- never an arbitrary https URL,
     which would let someone point every viewer's browser at a server
     they control (tracking / SSRF-flavoured abuse). Google picture
     URLs enter through the verified Google sign-in path instead.
+    `label` names the upload in error messages ("Profile picture",
+    "Item photo", ...).
     """
     header, comma, payload = value.partition(",")
     if not comma or not header.startswith("data:") \
             or not header.endswith(";base64"):
         raise HTTPException(
             status_code=422,
-            detail="Profile picture must be an uploaded image")
+            detail=f"{label} must be an uploaded image")
     media_type = header[len("data:"):-len(";base64")]
     if media_type not in _AVATAR_MAGIC:
         raise HTTPException(
             status_code=422,
-            detail="Profile picture must be a JPEG, PNG or WebP image")
+            detail=f"{label} must be a JPEG, PNG or WebP image")
     try:
         raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
         raise HTTPException(status_code=422,
-                            detail="Profile picture data is not valid")
-    if len(raw) > AVATAR_MAX_BYTES:
+                            detail=f"{label} data is not valid")
+    if len(raw) > max_bytes:
         raise HTTPException(
             status_code=422,
-            detail="Profile picture is too large (max 150 KB after resizing)")
+            detail=f"{label} is too large "
+                   f"(max {max_bytes // 1024} KB after resizing)")
     if not any(raw.startswith(magic) for magic in _AVATAR_MAGIC[media_type]):
         raise HTTPException(
             status_code=422,
-            detail="Profile picture bytes do not match its image type")
+            detail=f"{label} bytes do not match its image type")
     if media_type == "image/webp" and raw[8:12] != b"WEBP":
         raise HTTPException(
             status_code=422,
-            detail="Profile picture bytes do not match its image type")
+            detail=f"{label} bytes do not match its image type")
     return value
+
+
+def validate_avatar_data_url(value):
+    return validate_image_data_url(value, "Profile picture", AVATAR_MAX_BYTES)
+
+
+def validate_post_images(data):
+    """Validate an optional item photo pair; return (image, thumb).
+
+    Both sizes or neither: a thumbnail without the full image (or the
+    reverse) means a broken client, and storing half a photo would
+    show blurry cards or an empty detail sheet.
+    """
+    if (data.image is None) != (data.image_thumb is None):
+        raise HTTPException(
+            status_code=422,
+            detail="Item photo needs both a thumbnail and a full image")
+    if data.image is None:
+        return None, None
+    return (
+        validate_image_data_url(data.image, "Item photo",
+                                ITEM_IMAGE_MAX_BYTES),
+        validate_image_data_url(data.image_thumb, "Item photo thumbnail",
+                                ITEM_THUMB_MAX_BYTES),
+    )
 
 
 def avatar_for(db, user_id):
@@ -438,6 +481,9 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
         "created_at": p.created_at,
         "author_name": p.author.name,
         "author_avatar": None,   # filled below / by posts_to_dict
+        # Card-sized photo only. The full image is never in list
+        # payloads; the detail sheet fetches it separately.
+        "image_thumb": p.image_thumb,
         "author_id": p.author_id,
         "community_id": p.community_id,
         "is_mine": False,
@@ -533,6 +579,7 @@ def create_post(data: schemas.PostCreate,
                 current_user: models.User = Depends(get_current_user)):
     if data.terms == "rent" and data.price is None:
         raise HTTPException(status_code=422, detail="Rentals need a price")
+    image, image_thumb = validate_post_images(data)
 
     post = models.Post(
         author_id=current_user.id,
@@ -541,6 +588,8 @@ def create_post(data: schemas.PostCreate,
         title=data.title.strip(),
         description=data.description,
         price=data.price if data.terms == "rent" else None,
+        image=image,
+        image_thumb=image_thumb,
     )
     db.add(post)
     db.commit()
@@ -559,7 +608,8 @@ def list_posts(terms: str | None = None,
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
     query = (db.query(models.Post)
-               .options(joinedload(models.Post.author))
+               .options(joinedload(models.Post.author),
+                        defer(models.Post.image))
                .filter(
                    models.Post.community_id.is_(None),
                    models.Post.status == "open",
@@ -572,6 +622,26 @@ def list_posts(terms: str | None = None,
     posts = (query.order_by(models.Post.created_at.desc(), models.Post.id.desc())
                   .limit(limit).offset(offset).all())
     return posts_to_dict(posts, current_user, db)
+
+
+@app.get("/posts/{post_id}/image", response_model=schemas.PostImageOut)
+def post_image(post_id: int,
+               db: Session = Depends(get_db),
+               current_user: models.User = Depends(get_current_user)):
+    """Full-size item photo, fetched only when the detail sheet opens.
+
+    List payloads carry just the thumbnail, so a feed of 50 items does
+    not ship 50 full images. Visibility matches the listings: public
+    posts are visible to any signed-in user; a community post's photo
+    needs active membership, same as its listing (403 otherwise).
+    """
+    post = db.get(models.Post, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if post.community_id is not None:
+        require_active_member(db, current_user, post.community_id)
+    return {"image": post.image}
+
 
 @app.get("/me", response_model=schemas.UserOut)
 def me(current_user: models.User = Depends(get_current_user),
@@ -778,6 +848,7 @@ def create_community_post(community_id: int,
         raise HTTPException(status_code=422, detail="Offers need terms: lend, rent or giveaway")
     if data.kind == "offer" and data.terms == "rent" and data.price is None:
         raise HTTPException(status_code=422, detail="Rentals need a price")
+    image, image_thumb = validate_post_images(data)
 
     post = models.Post(
         author_id=current_user.id,
@@ -787,6 +858,8 @@ def create_community_post(community_id: int,
         title=data.title.strip(),
         description=data.description,
         price=data.price if data.terms == "rent" else None,
+        image=image,
+        image_thumb=image_thumb,
     )
     db.add(post)
     db.commit()
@@ -803,7 +876,8 @@ def list_community_posts(community_id: int,
                          current_user: models.User = Depends(get_current_user)):
     require_active_member(db, current_user, community_id)
     query = (db.query(models.Post)
-               .options(joinedload(models.Post.author))
+               .options(joinedload(models.Post.author),
+                        defer(models.Post.image))
                .filter(
                    models.Post.community_id == community_id,
                    models.Post.status == "open",
@@ -852,6 +926,7 @@ def request_to_dict(r, viewer, other_avatar=None):
         "id": r.id,
         "post_id": r.post_id,
         "post_title": r.post.title,
+        "post_image_thumb": r.post.image_thumb,
         "terms": r.post.terms,
         "status": r.status,
         "message": r.message,
@@ -928,6 +1003,8 @@ def my_requests(limit: int = Query(100, ge=1, le=200),
     rows = (db.query(models.BorrowRequest)
               .options(joinedload(models.BorrowRequest.post)
                            .joinedload(models.Post.author),
+                       joinedload(models.BorrowRequest.post)
+                           .defer(models.Post.image),
                        joinedload(models.BorrowRequest.requester))
               .join(models.Post, models.Post.id == models.BorrowRequest.post_id)
               .filter(or_(models.BorrowRequest.requester_id == current_user.id,
@@ -1219,6 +1296,10 @@ def my_offers(limit: int = Query(100, ge=1, le=200),
     rows = (db.query(models.HelpOffer)
               .options(joinedload(models.HelpOffer.post)
                            .joinedload(models.Post.author),
+                       joinedload(models.HelpOffer.post)
+                           .defer(models.Post.image),
+                       joinedload(models.HelpOffer.post)
+                           .defer(models.Post.image_thumb),
                        joinedload(models.HelpOffer.helper))
               .join(models.Post, models.Post.id == models.HelpOffer.post_id)
               .filter(or_(models.HelpOffer.helper_id == current_user.id,
@@ -1375,7 +1456,8 @@ def user_posts(user_id: int,
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
     posts = (db.query(models.Post)
-               .options(joinedload(models.Post.author))
+               .options(joinedload(models.Post.author),
+                        defer(models.Post.image))
                .filter(models.Post.author_id == user_id,
                        models.Post.community_id.is_(None),
                        models.Post.status == "open")

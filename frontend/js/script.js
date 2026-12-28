@@ -309,6 +309,174 @@ function fileToAvatarDataUrl(file) {
     });
 }
 
+/* =========================
+   1e. ITEM PHOTOS
+   One optional photo per item, resized in the browser to two
+   JPEG data URLs: a thumbnail for cards and a full image the
+   detail sheet fetches only when opened. Same storage reasoning
+   as profile pictures (ephemeral free-tier disk, small data URLs
+   in Postgres); the server re-validates type, size and bytes.
+========================= */
+
+// Item photos only ever come from uploads, so only data URLs are
+// rendered -- never an arbitrary https src (see safeAvatarSrc).
+function safeItemImageSrc(image) {
+    if (typeof image !== "string") { return null; }
+    return /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image)
+        ? image : null;
+}
+
+// Centre-crop maths for a 4:3 item photo: the largest centred 4:3
+// rectangle inside the original. Pure function, unit-checkable.
+function itemCropRect(width, height) {
+    let cropW = width;
+    let cropH = Math.floor(width * 3 / 4);
+    if (cropH > height) {
+        cropH = height;
+        cropW = Math.floor(height * 4 / 3);
+    }
+    return {
+        sx: Math.floor((width - cropW) / 2),
+        sy: Math.floor((height - cropH) / 2),
+        sw: cropW,
+        sh: cropH
+    };
+}
+
+// Turn a chosen file into {image, image_thumb} JPEG data URLs:
+// full ~900x675 for the detail sheet, thumb ~400x300 for cards.
+// Smaller originals are never upscaled beyond their crop size.
+function fileToItemImages(file) {
+    return new Promise(function (resolve, reject) {
+        if (!file || !/^image\//.test(file.type || "")) {
+            reject(new Error("Please choose an image file (JPG, PNG or WebP)."));
+            return;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+            reject(new Error("That image is over 10 MB. Please choose a smaller one."));
+            return;
+        }
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = function () {
+            URL.revokeObjectURL(url);
+            try {
+                const crop = itemCropRect(img.naturalWidth, img.naturalHeight);
+                function render(width, quality) {
+                    const w = Math.min(width, crop.sw);
+                    const canvas = document.createElement("canvas");
+                    canvas.width = w;
+                    canvas.height = Math.round(w * 3 / 4);
+                    const ctx = canvas.getContext("2d");
+                    ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh,
+                                  0, 0, canvas.width, canvas.height);
+                    return canvas.toDataURL("image/jpeg", quality);
+                }
+                resolve({
+                    image: render(900, 0.82),
+                    image_thumb: render(400, 0.8)
+                });
+            } catch (error) {
+                reject(new Error("That image could not be read. Please try another."));
+            }
+        };
+        img.onerror = function () {
+            URL.revokeObjectURL(url);
+            reject(new Error("That image could not be read. Please try another."));
+        };
+        img.src = url;
+    });
+}
+
+// Card thumbnail area: the photo when there is one (4:3, badge and
+// price overlaid), otherwise the tinted icon tile exactly as before.
+function postThumbHtml(post, info) {
+    const badge = '<span class="badge">' + info.label + '</span>' +
+        (post.price != null
+            ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '');
+    const src = safeItemImageSrc(post.image_thumb);
+    if (src) {
+        return '<div class="post-thumb has-photo">' +
+            '<img src="' + escapeHtml(src) + '" alt="' +
+                escapeHtml(post.title) + '" loading="lazy">' +
+            badge + '</div>';
+    }
+    return '<div class="post-thumb">' +
+        '<i data-lucide="' + info.icon + '"></i>' + badge + '</div>';
+}
+
+// Photo picker for the post forms. Markup + wiring are shared so
+// home and community forms behave identically. `state` is the
+// page's {image, image_thumb} object, mutated on pick/remove;
+// the returned reset() clears both state and preview.
+function itemPhotoFieldHtml(prefix, label) {
+    return '<label>' + escapeHtml(label) + '</label>' +
+        '<div class="item-photo-field" id="' + prefix + 'PhotoField">' +
+            '<div class="item-photo-preview" id="' + prefix + 'PhotoPreview" hidden>' +
+                '<img alt="Chosen item photo preview">' +
+            '</div>' +
+            '<div class="photo-edit-actions">' +
+                '<button type="button" class="mini-btn" data-photo-pick>Add a photo</button>' +
+                '<button type="button" class="mini-btn" data-photo-remove hidden>Remove photo</button>' +
+                '<p class="note">Optional. Cropped and shrunk in your browser ' +
+                'before upload, so any photo works. A photo showing the ' +
+                'condition helps people trust the listing.</p>' +
+            '</div>' +
+            '<input type="file" accept="image/*" hidden ' +
+                'aria-label="Choose an item photo">' +
+        '</div>';
+}
+
+function attachItemPhotoPicker(field, state) {
+    if (!field) { return function () {}; }
+    const input = field.querySelector('input[type="file"]');
+    const pick = field.querySelector("[data-photo-pick]");
+    const remove = field.querySelector("[data-photo-remove]");
+    const preview = field.querySelector(".item-photo-preview");
+    const previewImg = preview.querySelector("img");
+
+    function refresh() {
+        const src = safeItemImageSrc(state.image_thumb);
+        preview.hidden = !src;
+        if (src) { previewImg.src = src; }
+        pick.textContent = src ? "Change photo" : "Add a photo";
+        remove.hidden = !src;
+    }
+
+    pick.addEventListener("click", function () { input.click(); });
+    remove.addEventListener("click", function () {
+        state.image = null;
+        state.image_thumb = null;
+        input.value = "";
+        refresh();
+    });
+    input.addEventListener("change", async function () {
+        const file = input.files && input.files[0];
+        if (!file) { return; }
+        const restore = setBusy(pick, "Preparing\u2026");
+        try {
+            const images = await fileToItemImages(file);
+            state.image = images.image;
+            state.image_thumb = images.image_thumb;
+            refresh();
+        } catch (error) {
+            toast(error.message, "error");
+        } finally {
+            restore();
+            refresh();
+            input.value = "";
+        }
+    });
+
+    refresh();
+    return function reset() {
+        state.image = null;
+        state.image_thumb = null;
+        input.value = "";
+        refresh();
+    };
+}
+
 // Google sign-in (login + register pages). The server decides whether
 // this exists: GET /auth/config returns a client ID only when
 // GOOGLE_CLIENT_ID is set. Until then nothing loads, no button shows,
@@ -576,6 +744,10 @@ function terminalHtml(status) {
 
 let itemModalTrigger = null;   // card/button focus returns here on close
 
+// Full-size item photos fetched this session, by post id, so
+// reopening a sheet never downloads the same image twice.
+const fullImageCache = {};
+
 function closeItemDetail() {
     const backdrop = document.getElementById("itemModalBackdrop");
     if (backdrop) { backdrop.remove(); }
@@ -662,6 +834,15 @@ function openItemDetail(post, trigger, focusRequest) {
             '</form>';
     }
 
+    // Hero photo: thumbnail shows instantly (it came with the list),
+    // then the full image swaps in once fetched. No photo, no hero --
+    // the sheet looks exactly as it did before item photos.
+    const thumbSrc = safeItemImageSrc(post.image_thumb);
+    const heroHtml = thumbSrc
+        ? '<div class="item-hero"><img src="' + escapeHtml(thumbSrc) +
+          '" alt="' + escapeHtml(post.title) + '"></div>'
+        : '';
+
     const backdrop = document.createElement("div");
     backdrop.id = "itemModalBackdrop";
     backdrop.className = "item-modal-backdrop";
@@ -671,8 +852,10 @@ function openItemDetail(post, trigger, focusRequest) {
             '<button type="button" class="item-modal-close" aria-label="Close details">' +
                 '<i data-lucide="x"></i></button>' +
             '<div class="item-modal-scroll">' +
+                heroHtml +
                 '<div class="item-head type-' + escapeHtml(post.terms || "lend") + '">' +
-                    '<span class="item-head-icon"><i data-lucide="' + info.icon + '"></i></span>' +
+                    (thumbSrc ? ''
+                        : '<span class="item-head-icon"><i data-lucide="' + info.icon + '"></i></span>') +
                     '<div class="grow">' +
                         '<h2 id="itemModalTitle">' + escapeHtml(post.title) + '</h2>' +
                         '<p class="item-meta">' +
@@ -712,6 +895,25 @@ function openItemDetail(post, trigger, focusRequest) {
     document.body.classList.add("modal-open");
     document.addEventListener("keydown", itemModalKeys, true);
     renderIcons();
+
+    // Swap the thumbnail for the full photo when it arrives. The
+    // thumbnail is already a decent image, so a failed fetch (or a
+    // closed sheet) silently keeps it -- never an error state.
+    if (thumbSrc) {
+        const heroImg = backdrop.querySelector(".item-hero img");
+        const cached = safeItemImageSrc(fullImageCache[post.id]);
+        if (cached) {
+            heroImg.src = cached;
+        } else {
+            api("/posts/" + post.id + "/image").then(function (data) {
+                const full = data && safeItemImageSrc(data.image);
+                if (full) {
+                    fullImageCache[post.id] = full;
+                    if (document.contains(heroImg)) { heroImg.src = full; }
+                }
+            }).catch(function () { /* keep the thumbnail */ });
+        }
+    }
 
     backdrop.addEventListener("mousedown", function (event) {
         if (event.target === backdrop) { closeItemDetail(); }
@@ -1218,6 +1420,7 @@ if (feed) {
                 '<label for="homePrice">Price per day (\u20B9)</label>' +
                 '<input id="homePrice" type="number" min="0" step="1" inputmode="decimal" placeholder="e.g. 50">' +
             '</div>' +
+            itemPhotoFieldHtml("home", "Photo of the item") +
             '<p class="form-message" id="homeFormMessage" aria-live="polite"></p>' +
             '<div class="form-actions">' +
                 '<button type="submit" class="mini-btn primary">Post</button>' +
@@ -1228,6 +1431,10 @@ if (feed) {
 
     const notice = document.getElementById("homeNotice");
     const postForm = document.getElementById("homePostForm");
+    // Chosen item photo (data URLs), filled by the shared picker.
+    const homePhoto = { image: null, image_thumb: null };
+    const resetHomePhoto = attachItemPhotoPicker(
+        document.getElementById("homePhotoField"), homePhoto);
 
     function notify(text, type) {
         // Toasts float above the page, so feedback is visible
@@ -1245,6 +1452,7 @@ if (feed) {
 
     function closeForm() {
         postForm.reset();
+        resetHomePhoto();
         document.getElementById("homePriceField").hidden = true;
         document.getElementById("homeFormMessage").textContent = "";
         postForm.hidden = true;
@@ -1310,6 +1518,10 @@ if (feed) {
         }
 
         const body = { title: title, description: description || null, terms: terms };
+        if (homePhoto.image) {
+            body.image = homePhoto.image;
+            body.image_thumb = homePhoto.image_thumb;
+        }
 
         if (terms === "rent") {
             const priceInput = document.getElementById("homePrice");
@@ -1365,11 +1577,7 @@ if (feed) {
 
         return (
             '<article class="post-card clickable type-' + escapeHtml(post.terms || "lend") + '"' + cardAttrs(post) + '>' +
-                '<div class="post-thumb">' +
-                    '<i data-lucide="' + info.icon + '"></i>' +
-                    '<span class="badge">' + info.label + '</span>' +
-                    (post.price != null ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '') +
-                '</div>' +
+                postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
                     '<p class="post-where"><i data-lucide="globe"></i>Public</p>' +
@@ -1521,6 +1729,7 @@ if (communityApp) {
     let detailTab = "offers"; // "offers", "requests" or "members"
     let members = [];         // from GET /communities/{id}/members
     let postFormOpen = false;
+    const communityPhoto = { image: null, image_thumb: null };
     let searchTimer = null;
     let offersByPost = {};    // postId -> people who offered help (opened by the asker)
     let detailError = null;   // set when a community fails to load (shows Retry)
@@ -1798,11 +2007,7 @@ if (communityApp) {
 
         return (
             '<article class="post-card clickable type-' + (post.terms || "lend") + '"' + cardAttrs(post) + '>' +
-                '<div class="post-thumb">' +
-                    '<i data-lucide="' + info.icon + '"></i>' +
-                    '<span class="badge">' + info.label + '</span>' +
-                    (post.price != null ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '') +
-                '</div>' +
+                postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
@@ -1820,10 +2025,7 @@ if (communityApp) {
     function requestCard(post, c) {
         return (
             '<article class="post-card type-request">' +
-                '<div class="post-thumb">' +
-                    '<i data-lucide="hand-helping"></i>' +
-                    '<span class="badge">Request</span>' +
-                '</div>' +
+                postThumbHtml(post, { label: "Request", icon: "hand-helping" }) +
                 '<div class="post-body">' +
                     '<h3>' + escapeHtml(post.title) + '</h3>' +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
@@ -1885,6 +2087,7 @@ if (communityApp) {
                           '<input id="postPrice" type="number" min="0" step="1" inputmode="decimal" placeholder="e.g. 50">' +
                       '</div>'
                     : '') +
+                itemPhotoFieldHtml("post", isOffer ? "Photo of the item" : "Photo (optional)") +
                 '<p class="form-message" id="postFormMessage" aria-live="polite"></p>' +
                 '<div class="form-actions">' +
                     '<button type="submit" class="mini-btn primary">Post</button>' +
@@ -1984,6 +2187,8 @@ if (communityApp) {
                 : '<section class="feed" aria-label="Community posts">' + feedHtml + '</section>');
 
         attachCounter(document.getElementById("postDescription"));
+        attachItemPhotoPicker(
+            document.getElementById("postPhotoField"), communityPhoto);
         renderIcons();
     }
 
@@ -1991,6 +2196,8 @@ if (communityApp) {
         openId = id;
         detailTab = "offers";
         postFormOpen = false;
+        communityPhoto.image = null;
+        communityPhoto.image_thumb = null;
         offersByPost = {};
         notify("");
         showView("detail");
@@ -2157,6 +2364,10 @@ if (communityApp) {
             description: description || null,
             kind: isOffer ? "offer" : "request"
         };
+        if (communityPhoto.image) {
+            body.image = communityPhoto.image;
+            body.image_thumb = communityPhoto.image_thumb;
+        }
 
         if (isOffer) {
             body.terms = document.getElementById("postTerms").value;
@@ -2181,6 +2392,8 @@ if (communityApp) {
 
             if (created) {
                 postFormOpen = false;
+                communityPhoto.image = null;
+                communityPhoto.image_thumb = null;
                 await loadDetailData();
                 renderDetail();
                 notify("Posted.", "success");
@@ -2200,6 +2413,8 @@ if (communityApp) {
         if (tabButton) {
             detailTab = tabButton.dataset.dtab;
             postFormOpen = false;
+            communityPhoto.image = null;
+            communityPhoto.image_thumb = null;
             renderDetail();
             return;
         }
@@ -2228,6 +2443,8 @@ if (communityApp) {
 
         if (act === "cancel-post") {
             postFormOpen = false;
+            communityPhoto.image = null;
+            communityPhoto.image_thumb = null;
             renderDetail();
         }
 
@@ -2844,11 +3061,7 @@ if (profileApp) {
 
         return (
             '<article class="post-card clickable type-' + escapeHtml(post.terms || "lend") + '"' + cardAttrs(post) + '>' +
-                '<div class="post-thumb">' +
-                    '<i data-lucide="' + info.icon + '"></i>' +
-                    '<span class="badge">' + info.label + '</span>' +
-                    (post.price != null ? '<span class="price">\u20B9' + escapeHtml(post.price) + '/day</span>' : '') +
-                '</div>' +
+                postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
@@ -3276,8 +3489,13 @@ if (trackingApp) {
             facts += '<span>Total <strong>' + escapeHtml(money(r.total_price)) + '</strong></span>';
         }
 
+        const thumbSrc = safeItemImageSrc(r.post_image_thumb);
         return '<article class="track-card">' +
             '<div class="track-head">' +
+                (thumbSrc
+                    ? '<img class="track-thumb" src="' + escapeHtml(thumbSrc) +
+                      '" alt="' + escapeHtml(r.post_title) + '" loading="lazy">'
+                    : '') +
                 '<div class="grow">' +
                     '<h2>' + escapeHtml(r.post_title) + '</h2>' +
                     '<p class="note">' + escapeHtml(termsText[r.terms] || r.terms || "") +
