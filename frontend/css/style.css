@@ -325,3 +325,200 @@ body {
 .form-message.success {
     color: #15803d;
 }
+
+/* =========================
+   13. UX POLISH: toasts, waking banner, busy buttons,
+   retry blocks, search clear, bigger tap targets
+========================= */
+
+/* Toasts float above the mobile bottom bar (and its safe area) */
+.toast-box {
+    position: fixed;
+    left: 50%;
+    bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%);
+    z-index: 60;
+
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+
+    width: max-content;
+    max-width: min(92vw, 480px);
+    pointer-events: none;
+}
+
+.toast {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    padding: 12px 14px;
+    background: var(--primary);
+    color: #ffffff;
+    border-radius: 12px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.28);
+
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.4;
+    pointer-events: auto;
+}
+
+.toast.success { background: #166534; }
+.toast.error { background: #991b1b; }
+
+.toast-close {
+    flex-shrink: 0;
+    width: 32px;
+    height: 32px;
+    margin: -6px -8px -6px 0;
+
+    background: transparent;
+    border: none;
+    color: inherit;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+/* "Server is waking up" banner: top centre, below the top bar */
+.waking-banner {
+    position: fixed;
+    top: calc(72px + env(safe-area-inset-top, 0px));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 59;
+
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    width: max-content;
+    max-width: min(92vw, 520px);
+    padding: 12px 16px;
+
+    background: #fef9c3;
+    color: #854d0e;
+    border: 1px solid #fde68a;
+    border-radius: 12px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.waking-banner[hidden] { display: none; }
+
+/* Small spinner used by busy buttons and the waking banner */
+.spinner {
+    display: inline-block;
+    flex-shrink: 0;
+    width: 15px;
+    height: 15px;
+    margin-right: 7px;
+    vertical-align: -2px;
+
+    border: 2px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    opacity: 0.85;
+    animation: spin 0.7s linear infinite;
+}
+
+.waking-banner .spinner { margin-right: 0; }
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spinner { animation-duration: 2s; }
+}
+
+/* Busy buttons keep their size, just stop accepting clicks */
+button[aria-busy="true"] {
+    opacity: 0.75;
+    cursor: progress;
+}
+
+/* Load-failure block with Retry */
+.load-error {
+    padding: 22px 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    text-align: center;
+}
+
+.load-error .note {
+    margin: 6px 0 14px;
+    color: var(--secondary);
+    font-size: 14px;
+}
+
+.load-error .retry-btn {
+    min-height: 44px;
+    padding: 0 22px;
+}
+
+/* Search clear (x) button, injected by script.js */
+.search input { padding-right: 44px; }
+
+.search-clear {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+
+    width: 36px;
+    height: 36px;
+
+    background: transparent;
+    border: none;
+    border-radius: 50%;
+    color: var(--secondary);
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.search-clear:hover { color: var(--primary); }
+
+/* Invalid fields get a visible edge, not just a message */
+input[aria-invalid="true"],
+textarea[aria-invalid="true"] {
+    border-color: #dc2626 !important;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.12);
+}
+
+/* Character counters under textareas */
+.char-count {
+    margin-top: 4px;
+    text-align: right;
+    font-size: 12px;
+    color: var(--secondary);
+}
+
+/* "Next step" hint on tracking cards and chat header */
+.next-step {
+    flex-basis: 100%;
+    margin-top: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--primary);
+}
+
+.thread-context .next-step { margin-top: 4px; }
+
+/* Visible keyboard focus everywhere interactive */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+    outline: 3px solid #94a3b8;
+    outline-offset: 2px;
+}

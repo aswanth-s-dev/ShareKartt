@@ -34,6 +34,198 @@ function showMessage(element, text, type) {
 }
 
 renderIcons();
+/* =========================
+   1b. SHARED UX HELPERS
+   Toasts, the "server waking up" notice, busy buttons,
+   confirm wording, retry blocks and small form helpers.
+   Every page uses these so feedback feels the same everywhere.
+========================= */
+
+// A toast is a small message that floats above the page (and above
+// the mobile bottom bar), then disappears by itself. Unlike the old
+// notice line at the top of a page, you see it wherever you scrolled.
+function toast(text, type) {
+    if (!text) { return; }
+    let box = document.getElementById("toastBox");
+    if (!box) {
+        box = document.createElement("div");
+        box.id = "toastBox";
+        box.className = "toast-box";
+        document.body.appendChild(box);
+    }
+    const item = document.createElement("div");
+    item.className = "toast " + (type || "");
+    // Errors interrupt screen readers; successes are polite.
+    item.setAttribute("role", type === "error" ? "alert" : "status");
+    const label = document.createElement("span");
+    label.textContent = text;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "toast-close";
+    close.setAttribute("aria-label", "Dismiss message");
+    close.textContent = "\u00D7";
+    close.addEventListener("click", function () { item.remove(); });
+    item.append(label, close);
+    box.appendChild(item);
+    // Keep at most 3 toasts so they never cover the screen.
+    while (box.children.length > 3) { box.firstChild.remove(); }
+    setTimeout(function () { item.remove(); }, type === "error" ? 7000 : 4500);
+}
+
+// The free backend sleeps after ~15 idle minutes and needs up to a
+// minute to wake. If any request is still running after 3 seconds,
+// show one shared banner until the last slow request finishes.
+// A counter (not a boolean) stops overlapping calls from hiding it
+// early or stacking copies of it.
+let slowRequests = 0;
+function slowRequestStarted() {
+    slowRequests += 1;
+    if (slowRequests > 1) { return; }
+    let banner = document.getElementById("wakingBanner");
+    if (!banner) {
+        banner = document.createElement("div");
+        banner.id = "wakingBanner";
+        banner.className = "waking-banner";
+        banner.setAttribute("role", "status");
+        banner.innerHTML = '<span class="spinner" aria-hidden="true"></span>' +
+            '<span>Server is waking up\u2026 this can take up to a minute on first load. Hang tight.</span>';
+        document.body.appendChild(banner);
+    }
+    banner.hidden = false;
+}
+function slowRequestFinished() {
+    slowRequests = Math.max(0, slowRequests - 1);
+    if (slowRequests === 0) {
+        const banner = document.getElementById("wakingBanner");
+        if (banner) { banner.hidden = true; }
+    }
+}
+
+// Put a button into its busy state (disabled + spinner + label) and
+// return a function that restores it. Prevents double-submits and
+// always restores, including after errors, when used with finally.
+function setBusy(button, label) {
+    if (!button) { return function () {}; }
+    const original = button.innerHTML;
+    const wasDisabled = button.disabled;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    button.innerHTML = '<span class="spinner" aria-hidden="true"></span>' +
+        escapeHtml(label || "Working\u2026");
+    let restored = false;
+    return function () {
+        if (restored) { return; }
+        restored = true;
+        button.disabled = wasDisabled;
+        button.removeAttribute("aria-busy");
+        button.innerHTML = original;
+        renderIcons();
+    };
+}
+
+// Confirm before actions that cannot be undone from the UI, saying
+// plainly what will happen. Returns true when the user agrees.
+function confirmAction(action, terms) {
+    const wording = {
+        decline: "Decline this request? The other person will see it as declined, and the item stays available for others.",
+        cancel: "Cancel your request? The owner will see it as cancelled. You can request again later if the item is still available.",
+        "return": "Mark this item as returned? Tracking will close and the item becomes available again.",
+        handover: terms === "giveaway"
+            ? "Mark this item as given away? This completes the giveaway and cannot be undone here."
+            : "Mark this item as handed over? The due-date countdown starts now."
+    };
+    return !wording[action] || window.confirm(wording[action]);
+}
+
+// A load-failure block with a working Retry button, instead of a
+// dead-end error line. `retry` is called when the button is pressed.
+function showLoadError(container, message, retry) {
+    container.innerHTML =
+        '<div class="load-error" role="alert">' +
+            '<p><strong>Could not load this.</strong></p>' +
+            '<p class="note">' + escapeHtml(message || "Something went wrong.") + '</p>' +
+            '<button type="button" class="mini-btn primary retry-btn">Retry</button>' +
+        '</div>';
+    const button = container.querySelector(".retry-btn");
+    button.addEventListener("click", async function () {
+        const restore = setBusy(button, "Retrying\u2026");
+        try { await retry(); } finally { restore(); }
+    });
+}
+
+// Mark a field invalid, show the message, and move focus to it so
+// keyboard and screen-reader users land on the problem.
+function markInvalid(input, messageEl, text) {
+    if (messageEl) { showMessage(messageEl, text, "error"); }
+    if (input) {
+        input.setAttribute("aria-invalid", "true");
+        input.addEventListener("input", function clear() {
+            input.removeAttribute("aria-invalid");
+            input.removeEventListener("input", clear);
+        });
+        input.focus();
+    }
+}
+
+// "123 / 2000" under a textarea that has a maxlength.
+function attachCounter(textarea) {
+    if (!textarea || !textarea.maxLength || textarea.dataset.counted) { return; }
+    textarea.dataset.counted = "1";
+    const note = document.createElement("p");
+    note.className = "note char-count";
+    textarea.insertAdjacentElement("afterend", note);
+    const update = function () {
+        note.textContent = textarea.value.length + " / " + textarea.maxLength;
+    };
+    textarea.addEventListener("input", update);
+    update();
+}
+
+// Session expired: remember why, so the login page can explain
+// instead of silently dumping the user there.
+function sessionExpired() {
+    localStorage.removeItem("token");
+    try {
+        sessionStorage.setItem("flashMessage",
+            "Your session expired. Please sign in again to continue.");
+    } catch (error) { /* private mode: the redirect still works */ }
+    window.location.href = "login.html";
+}
+
+// Search boxes get a clear (\u00D7) button that appears once you type.
+// Clearing fires the same "input" event typing does, so each page's
+// existing search handler refreshes the list by itself.
+document.querySelectorAll(".search input").forEach(function (input) {
+    input.setAttribute("enterkeyhint", "search");
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "search-clear";
+    clear.setAttribute("aria-label", "Clear search");
+    clear.textContent = "\u00D7";
+    clear.hidden = true;
+    input.insertAdjacentElement("afterend", clear);
+    input.addEventListener("input", function () { clear.hidden = !input.value; });
+    clear.addEventListener("click", function () {
+        input.value = "";
+        clear.hidden = true;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.focus();
+    });
+});
+
+// The bell has no notifications backend yet; say so instead of
+// being a dead "#" link. Updates live in Messages and Tracking.
+document.querySelectorAll('.icon-button[aria-label="Notifications"]').forEach(function (bell) {
+    bell.addEventListener("click", function (event) {
+        event.preventDefault();
+        toast("No notifications yet. New requests appear in Messages and Tracking.");
+    });
+});
+
+// Tell assistive tech which nav link is the current page.
+document.querySelectorAll(".bottom-nav a.active, .account-links a.active").forEach(function (link) {
+    link.setAttribute("aria-current", "page");
+});
 
 
 /* =========================
@@ -92,10 +284,18 @@ const API_TIMEOUT_MS = 60000;
 async function fetchWithTimeout(url, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(function () { controller.abort(); }, API_TIMEOUT_MS);
+    // Only slow requests show the waking banner; fast ones stay quiet.
+    let slow = false;
+    const slowTimer = setTimeout(function () {
+        slow = true;
+        slowRequestStarted();
+    }, 3000);
     try {
         return await fetch(url, { ...options, signal: controller.signal });
     } finally {
         clearTimeout(timer);
+        clearTimeout(slowTimer);
+        if (slow) { slowRequestFinished(); }
     }
 }
 
@@ -120,10 +320,9 @@ async function api(path, options = {}) {
         throw new Error("Cannot reach the server. Is the backend running?");
     }
 
-    // Token expired or invalid: log out
+    // Token expired or invalid: explain, then go to login
     if (response.status === 401) {
-        localStorage.removeItem("token");
-        window.location.href = "login.html";
+        sessionExpired();
         return null;
     }
 
@@ -160,10 +359,9 @@ async function loadCurrentUser() {
             headers: { Authorization: "Bearer " + token }
         });
 
-        // Token expired or invalid: log out
+        // Token expired or invalid: explain, then go to login
         if (response.status === 401) {
-            localStorage.removeItem("token");
-            window.location.href = "login.html";
+            sessionExpired();
             return null;
         }
 
@@ -225,42 +423,66 @@ if (loginForm) {
 
     const message = document.getElementById("formMessage");
 
+    // If we arrived here because a session expired, say so.
+    try {
+        const flash = sessionStorage.getItem("flashMessage");
+        if (flash) {
+            sessionStorage.removeItem("flashMessage");
+            showMessage(message, flash, "error");
+        }
+    } catch (error) { /* ignore */ }
+
     loginForm.addEventListener("submit", async function (event) {
 
         // Prevent page refresh
         event.preventDefault();
 
-        const email = document.getElementById("email").value.trim();
-        const password = document.getElementById("password").value;
+        const emailInput = document.getElementById("email");
+        const passwordInput = document.getElementById("password");
+        const email = emailInput.value.trim();
+        const password = passwordInput.value;
 
-        if (!email || !password) {
-            showMessage(message, "Please fill in all fields.", "error");
+        if (!email) {
+            markInvalid(emailInput, message, "Please enter your email address.");
+            return;
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            markInvalid(emailInput, message, "That email address does not look complete.");
+            return;
+        }
+        if (!password) {
+            markInvalid(passwordInput, message, "Please enter your password.");
             return;
         }
 
-        // Send the email and password to the backend
+        const restore = setBusy(loginForm.querySelector("button[type=submit]"), "Signing in\u2026");
         try {
-            const response = await fetch(API_URL + "/auth/login", {
+            const response = await fetchWithTimeout(API_URL + "/auth/login", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ email: email, password: password })
             });
 
-            const data = await response.json();
+            const data = await response.json().catch(function () { return null; });
 
             if (response.ok) {
                 // Keep the token so other pages can prove who you are
                 localStorage.setItem("token", data.access_token);
                 window.location.href = "index.html";
-            } else {
-                const text = typeof data.detail === "string"
-                    ? data.detail
-                    : "Please check your details and try again.";
-                showMessage(message, text, "error");
+                return; // keep the busy state while the page changes
             }
+            const text = response.status === 429
+                ? "Too many sign-in attempts. Please wait a minute and try again."
+                : (data && typeof data.detail === "string"
+                    ? data.detail
+                    : "Please check your details and try again.");
+            showMessage(message, text, "error");
         } catch (error) {
-            showMessage(message, "Cannot reach the server. Is the backend running?", "error");
+            showMessage(message, error.name === "AbortError"
+                ? "The server is taking too long to respond. It may be waking up - please try again in a moment."
+                : "Cannot reach the server. Check your connection and try again.", "error");
         }
+        restore();
     });
 }
 
@@ -279,34 +501,36 @@ if (registerForm) {
 
         event.preventDefault();
 
-        const name = document.getElementById("fullName").value.trim();
-        const email = document.getElementById("email").value.trim();
-        const password = document.getElementById("password").value;
-        const confirm = document.getElementById("confirmPassword").value;
+        const nameInput = document.getElementById("fullName");
+        const emailInput = document.getElementById("email");
+        const passwordInput = document.getElementById("password");
+        const confirmInput = document.getElementById("confirmPassword");
+        const name = nameInput.value.trim();
+        const email = emailInput.value.trim();
+        const password = passwordInput.value;
+        const confirm = confirmInput.value;
 
-        if (!name || !email || !password || !confirm) {
-            showMessage(message, "Please fill in all fields.", "error");
+        if (!name) {
+            markInvalid(nameInput, message, "Please enter your name.");
             return;
         }
-
-        if (!email.includes("@") || !email.includes(".")) {
-            showMessage(message, "Please enter a valid email address.", "error");
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            markInvalid(emailInput, message, "Please enter a valid email address.");
             return;
         }
-
         if (password.length < 8) {
-            showMessage(message, "Password must be at least 8 characters.", "error");
+            markInvalid(passwordInput, message,
+                "Password must be at least 8 characters (currently " + password.length + ").");
             return;
         }
-
         if (password !== confirm) {
-            showMessage(message, "Passwords do not match.", "error");
+            markInvalid(confirmInput, message, "Passwords do not match.");
             return;
         }
 
-        // Send the new account details to the backend
+        const restore = setBusy(registerForm.querySelector("button[type=submit]"), "Creating account\u2026");
         try {
-            const response = await fetch(API_URL + "/auth/register", {
+            const response = await fetchWithTimeout(API_URL + "/auth/register", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ name: name, email: email, password: password })
@@ -315,16 +539,21 @@ if (registerForm) {
             if (response.ok) {
                 showMessage(message, "Account created. Redirecting to sign in...", "success");
                 setTimeout(function () { window.location.href = "login.html"; }, 1000);
-            } else {
-                const data = await response.json();
-                const text = typeof data.detail === "string"
-                    ? data.detail
-                    : "Please check your details and try again.";
-                showMessage(message, text, "error");
+                return; // keep the busy state while the page changes
             }
+            const data = await response.json().catch(function () { return null; });
+            const text = response.status === 429
+                ? "Too many attempts. Please wait a minute and try again."
+                : (data && typeof data.detail === "string"
+                    ? data.detail
+                    : "Please check your details and try again.");
+            showMessage(message, text, "error");
         } catch (error) {
-            showMessage(message, "Cannot reach the server. Is the backend running?", "error");
+            showMessage(message, error.name === "AbortError"
+                ? "The server is taking too long to respond. It may be waking up - please try again in a moment."
+                : "Cannot reach the server. Check your connection and try again.", "error");
         }
+        restore();
     });
 }
 
@@ -401,7 +630,7 @@ if (feed) {
             '</select>' +
             '<div id="homePriceField" hidden>' +
                 '<label for="homePrice">Price per day (\u20B9)</label>' +
-                '<input id="homePrice" type="number" min="0" step="1" placeholder="e.g. 50">' +
+                '<input id="homePrice" type="number" min="0" step="1" inputmode="decimal" placeholder="e.g. 50">' +
             '</div>' +
             '<p class="form-message" id="homeFormMessage" aria-live="polite"></p>' +
             '<div class="form-actions">' +
@@ -415,9 +644,10 @@ if (feed) {
     const postForm = document.getElementById("homePostForm");
 
     function notify(text, type) {
-        notice.textContent = text || "";
-        notice.className = "community-notice " + (type || "");
-        notice.hidden = !text;
+        // Toasts float above the page, so feedback is visible
+        // wherever the user has scrolled to.
+        notice.hidden = true;
+        if (text) { toast(text, type); }
     }
 
     function openForm() {
@@ -448,30 +678,41 @@ if (feed) {
         try {
             await loadPosts();
         } catch (error) {
+            // A retry button beats a dead-end error, especially
+            // while the free server is still waking up.
+            if (!posts.length) {
+                emptyState.hidden = true;
+                resultCount.textContent = "";
+                showLoadError(feed, error.message, refreshFeed);
+                return;
+            }
             notify(error.message, "error");
         }
         renderFeed();
     }
 
     // Ask for an item -> POST /posts/{id}/requests, then open the chat
-    async function requestItem(id) {
+    async function requestItem(id, button) {
         const text = window.prompt("Add a short message for the owner (optional):", "");
         if (text === null) { return; }
+        const restore = setBusy(button, "Sending\u2026");
         try {
             const created = await api("/posts/" + id + "/requests", {
                 method: "POST",
                 body: JSON.stringify({ message: text.trim() || null })
             });
             window.location.href = "messages.html#r" + created.id;
+            return;
         } catch (error) {
             notify(error.message, "error");
-            window.scrollTo({ top: 0, behavior: "smooth" });
         }
+        restore();
     }
 
     // Delete your own post -> DELETE /posts/{id}
-    async function deletePost(id) {
+    async function deletePost(id, button) {
         if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
+        const restore = setBusy(button, "Deleting\u2026");
         try {
             await api("/posts/" + id, { method: "DELETE" });
             await loadPosts();
@@ -479,8 +720,8 @@ if (feed) {
             notify("Post deleted.", "success");
         } catch (error) {
             notify(error.message, "error");
+            restore();
         }
-        window.scrollTo({ top: 0, behavior: "smooth" });
     }
 
     // Share a new item -> POST /posts
@@ -492,23 +733,24 @@ if (feed) {
         const terms = document.getElementById("homeTerms").value;
 
         if (title.length < 3) {
-            showMessage(message, "Please enter a title of at least 3 characters.", "error");
+            markInvalid(document.getElementById("homeTitle"), message,
+                "Please enter a title of at least 3 characters.");
             return;
         }
 
         const body = { title: title, description: description || null, terms: terms };
 
         if (terms === "rent") {
-            const price = document.getElementById("homePrice").value;
-            if (price === "" || Number(price) < 0) {
-                showMessage(message, "Please enter the rental price.", "error");
+            const priceInput = document.getElementById("homePrice");
+            if (priceInput.value === "" || Number(priceInput.value) <= 0) {
+                markInvalid(priceInput, message,
+                    "Rentals need a price per day above \u20B90. Choose Lend or Giveaway if it is free.");
                 return;
             }
-            body.price = Number(price);
+            body.price = Number(priceInput.value);
         }
 
-        const button = postForm.querySelector("button[type=submit]");
-        button.disabled = true;
+        const restore = setBusy(postForm.querySelector("button[type=submit]"), "Posting\u2026");
 
         try {
             const created = await api("/posts", { method: "POST", body: JSON.stringify(body) });
@@ -524,7 +766,7 @@ if (feed) {
         } catch (error) {
             showMessage(message, error.message, "error");
         } finally {
-            button.disabled = false;
+            restore();
         }
     }
 
@@ -582,8 +824,8 @@ if (feed) {
         feed.innerHTML = visible.map(buildCard).join("");
 
         emptyState.textContent = searchText.trim() || activeType !== "all"
-            ? "No items match your search or filter."
-            : "Nothing shared yet. Be the first to post something!";
+            ? "No items match your search or filter. Try clearing the search."
+            : "Nothing shared yet. Tap Post to share the first item, or join a community to see items shared there.";
         emptyState.hidden = visible.length !== 0;
 
         resultCount.textContent =
@@ -598,8 +840,8 @@ if (feed) {
         const button = event.target.closest("button[data-act]");
         if (!button) { return; }
         const id = Number(button.dataset.id);
-        if (button.dataset.act === "borrow") { requestItem(id); }
-        if (button.dataset.act === "delete-post") { deletePost(id); }
+        if (button.dataset.act === "borrow") { requestItem(id, button); }
+        if (button.dataset.act === "delete-post") { deletePost(id, button); }
     });
 
     filterButtons.forEach(function (button) {
@@ -642,6 +884,11 @@ if (feed) {
     document.getElementById("homeTerms").addEventListener("change", function (event) {
         document.getElementById("homePriceField").hidden = event.target.value !== "rent";
     });
+
+    attachCounter(document.getElementById("homeDescription"));
+
+    // Other pages link to index.html#post to start a post.
+    if (window.location.hash === "#post") { openForm(); }
 
     // Skeleton cards while the first load runs: they hold the same
     // shape as real cards, so the page does not jump when data lands.
@@ -698,6 +945,7 @@ if (communityApp) {
     let postFormOpen = false;
     let searchTimer = null;
     let offersByPost = {};    // postId -> people who offered help (opened by the asker)
+    let detailError = null;   // set when a community fails to load (shows Retry)
 
     /* ----- small helpers ----- */
 
@@ -740,9 +988,10 @@ if (communityApp) {
     const notice = document.getElementById("communityNotice");
 
     function notify(text, type) {
-        notice.textContent = text || "";
-        notice.className = "community-notice " + (type || "");
-        notice.hidden = !text;
+        // Toasts float above the page, so feedback is visible
+        // wherever the user has scrolled to.
+        notice.hidden = true;
+        if (text) { toast(text, type); }
     }
 
     function setActiveTab(newTab) {
@@ -815,6 +1064,7 @@ if (communityApp) {
 
     async function loadDetailData() {
         const c = findCommunity(openId);
+        detailError = null;
         try {
             posts = (await api("/communities/" + openId + "/posts")) || [];
             members = (await api("/communities/" + openId + "/members")) || [];
@@ -825,7 +1075,7 @@ if (communityApp) {
             posts = [];
             members = [];
             joinRequests = [];
-            notify(error.message, "error");
+            detailError = error.message;
         }
     }
 
@@ -890,6 +1140,12 @@ if (communityApp) {
         try {
             await loadCommunities();
         } catch (error) {
+            if (!communities.length) {
+                emptyState.hidden = true;
+                resultCount.textContent = "";
+                showLoadError(grid, error.message, refreshList);
+                return;
+            }
             notify(error.message, "error");
         }
         renderList();
@@ -1048,7 +1304,7 @@ if (communityApp) {
                       '</select>' +
                       '<div id="priceField" hidden>' +
                           '<label for="postPrice">Price per day (\u20B9)</label>' +
-                          '<input id="postPrice" type="number" min="0" step="1" placeholder="e.g. 50">' +
+                          '<input id="postPrice" type="number" min="0" step="1" inputmode="decimal" placeholder="e.g. 50">' +
                       '</div>'
                     : '') +
                 '<p class="form-message" id="postFormMessage" aria-live="polite"></p>' +
@@ -1096,6 +1352,17 @@ if (communityApp) {
         const offers = posts.filter(function (p) { return p.kind === "offer"; });
         const requests = posts.filter(function (p) { return p.kind === "request"; });
 
+        if (detailError) {
+            detailView.innerHTML =
+                '<button type="button" class="back-link" data-act="back">' +
+                    '<i data-lucide="arrow-left"></i> Communities</button>' +
+                '<div id="detailErrorBox"></div>';
+            renderIcons();
+            showLoadError(document.getElementById("detailErrorBox"), detailError,
+                async function () { await loadDetailData(); renderDetail(); });
+            return;
+        }
+
         const shown = detailTab === "offers" ? offers : requests;
         const feedHtml = shown.length
             ? shown.map(function (p) {
@@ -1138,6 +1405,7 @@ if (communityApp) {
                 ? membersHtml()
                 : '<section class="feed" aria-label="Community posts">' + feedHtml + '</section>');
 
+        attachCounter(document.getElementById("postDescription"));
         renderIcons();
     }
 
@@ -1156,7 +1424,8 @@ if (communityApp) {
 
     /* ----- actions ----- */
 
-    async function joinCommunity(id) {
+    async function joinCommunity(id, button) {
+        const restore = setBusy(button, "Joining\u2026");
         try {
             const result = await api("/communities/" + id + "/join", { method: "POST" });
             if (!result) { return; }
@@ -1171,10 +1440,14 @@ if (communityApp) {
             }
         } catch (error) {
             notify(error.message, "error");
+            restore();
         }
     }
 
-    async function decideRequest(userId, action) {
+    async function decideRequest(userId, action, button) {
+        if (action === "decline" &&
+            !window.confirm("Decline this join request? They can request again later.")) { return; }
+        const restore = setBusy(button, action === "approve" ? "Approving\u2026" : "Declining\u2026");
         try {
             await api("/communities/" + openId + "/requests/" + userId, {
                 method: "PATCH",
@@ -1186,13 +1459,15 @@ if (communityApp) {
             notify(action === "approve" ? "Member approved." : "Request declined.", "success");
         } catch (error) {
             notify(error.message, "error");
+            restore();
         }
     }
 
    // Ask for an item (lend / rent / giveaway) -> POST /posts/{id}/requests
-async function requestItem(id) {
+async function requestItem(id, button) {
     const text = window.prompt("Add a short message for the owner (optional):", "");
     if (text === null) { return; }
+    const restore = setBusy(button, "Sending\u2026");
     try {
         const created = await api("/posts/" + id + "/requests", {
             method: "POST",
@@ -1204,14 +1479,15 @@ async function requestItem(id) {
         return;
     } catch (error) {
         notify(error.message, "error");
+        restore();
     }
-    window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
     // Offer help on someone's request -> POST /posts/{id}/offers
-    async function offerHelp(id) {
+    async function offerHelp(id, button) {
         const text = window.prompt("Add a short message (optional):", "");
         if (text === null) { return; }
+        const restore = setBusy(button, "Sending\u2026");
         try {
             const created = await api("/posts/" + id + "/offers", {
                 method: "POST",
@@ -1223,29 +1499,31 @@ async function requestItem(id) {
             return;
         } catch (error) {
             notify(error.message, "error");
+            restore();
         }
-        window.scrollTo({ top: 0, behavior: "smooth" });
     }
 
     // The asker opens/closes the list of helpers -> GET /posts/{id}/offers
-    async function toggleOffers(id) {
+    async function toggleOffers(id, button) {
         if (offersByPost[id]) {
             delete offersByPost[id];
             renderDetail();
             return;
         }
+        const restore = setBusy(button, "Loading\u2026");
         try {
             offersByPost[id] = (await api("/posts/" + id + "/offers")) || [];
             renderDetail();
         } catch (error) {
             notify(error.message, "error");
-            window.scrollTo({ top: 0, behavior: "smooth" });
+            restore();
         }
     }
 
     // Delete a post -> DELETE /posts/{id}
-    async function deletePost(id) {
+    async function deletePost(id, button) {
         if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
+        const restore = setBusy(button, "Deleting\u2026");
         try {
             await api("/posts/" + id, { method: "DELETE" });
             delete offersByPost[id];
@@ -1254,8 +1532,8 @@ async function requestItem(id) {
             notify("Post deleted.", "success");
         } catch (error) {
             notify(error.message, "error");
+            restore();
         }
-        window.scrollTo({ top: 0, behavior: "smooth" });
     }
 
     async function submitCommunity(form) {
@@ -1265,12 +1543,12 @@ async function requestItem(id) {
         const description = document.getElementById("cDescription").value.trim();
 
         if (name.length < 3) {
-            showMessage(message, "Please enter a name of at least 3 characters.", "error");
+            markInvalid(document.getElementById("cName"), message,
+                "Please enter a name of at least 3 characters.");
             return;
         }
 
-        const button = form.querySelector("button[type=submit]");
-        button.disabled = true;
+        const restore = setBusy(form.querySelector("button[type=submit]"), "Creating\u2026");
 
         try {
             const created = await api("/communities", {
@@ -1296,7 +1574,7 @@ async function requestItem(id) {
         } catch (error) {
             showMessage(message, error.message, "error");
         } finally {
-            button.disabled = false;
+            restore();
         }
     }
 
@@ -1308,7 +1586,8 @@ async function requestItem(id) {
         const description = document.getElementById("postDescription").value.trim();
 
         if (title.length < 3) {
-            showMessage(message, "Please enter a title of at least 3 characters.", "error");
+            markInvalid(document.getElementById("postTitle"), message,
+                "Please enter a title of at least 3 characters.");
             return;
         }
 
@@ -1321,17 +1600,17 @@ async function requestItem(id) {
         if (isOffer) {
             body.terms = document.getElementById("postTerms").value;
             if (body.terms === "rent") {
-                const price = document.getElementById("postPrice").value;
-                if (price === "" || Number(price) < 0) {
-                    showMessage(message, "Please enter the rental price.", "error");
+                const priceInput = document.getElementById("postPrice");
+                if (priceInput.value === "" || Number(priceInput.value) <= 0) {
+                    markInvalid(priceInput, message,
+                        "Rentals need a price per day above \u20B90. Choose Lend or Giveaway if it is free.");
                     return;
                 }
-                body.price = Number(price);
+                body.price = Number(priceInput.value);
             }
         }
 
-        const button = form.querySelector("button[type=submit]");
-        button.disabled = true;
+        const restore = setBusy(form.querySelector("button[type=submit]"), "Posting\u2026");
 
         try {
             const created = await api("/communities/" + openId + "/posts", {
@@ -1348,7 +1627,7 @@ async function requestItem(id) {
             }
         } catch (error) {
             showMessage(message, error.message, "error");
-            button.disabled = false;
+            restore();
         }
     }
 
@@ -1370,7 +1649,7 @@ async function requestItem(id) {
         const act = button.dataset.act;
 
         if (act === "open") { showDetail(Number(button.dataset.id)); }
-        if (act === "join" || act === "request") { joinCommunity(Number(button.dataset.id)); }
+        if (act === "join" || act === "request") { joinCommunity(Number(button.dataset.id), button); }
         if (act === "back") { notify(""); showList(); }
 
         if (act === "new-community") {
@@ -1392,13 +1671,13 @@ async function requestItem(id) {
         }
 
         if (act === "approve" || act === "decline") {
-            decideRequest(Number(button.dataset.uid), act);
+            decideRequest(Number(button.dataset.uid), act, button);
         }
 
-        if (act === "borrow") { requestItem(Number(button.dataset.id)); }
-        if (act === "help") { offerHelp(Number(button.dataset.id)); }
-        if (act === "view-offers") { toggleOffers(Number(button.dataset.id)); }
-        if (act === "delete-post") { deletePost(Number(button.dataset.id)); }
+        if (act === "borrow") { requestItem(Number(button.dataset.id), button); }
+        if (act === "help") { offerHelp(Number(button.dataset.id), button); }
+        if (act === "view-offers") { toggleOffers(Number(button.dataset.id), button); }
+        if (act === "delete-post") { deletePost(Number(button.dataset.id), button); }
     });
 
     communityApp.addEventListener("submit", async function (event) {
@@ -1432,6 +1711,7 @@ async function requestItem(id) {
         }, 250);
     });
 
+    attachCounter(document.getElementById("cDescription"));
     grid.innerHTML = '<p class="note">Loading communities...</p>';
     refreshList();
 }
@@ -1488,6 +1768,7 @@ if (chatApp) {
     let messages = [];        // messages of the open chat
     let activeKey = null;     // "r12" = borrow request 12, "o5" = help offer 5
     let query = "";
+    let lastChatError = "";   // stops polling from repeating the same error toast
 
     /* ----- small helpers ----- */
 
@@ -1544,9 +1825,10 @@ if (chatApp) {
     const chatNotice = document.getElementById("chatNotice");
 
     function notify(text, type) {
-        chatNotice.textContent = text || "";
-        chatNotice.className = "community-notice " + (type || "");
-        chatNotice.hidden = !text;
+        // Toasts float above the page, so feedback is visible
+        // wherever the user has scrolled to.
+        chatNotice.hidden = true;
+        if (text) { toast(text, type); }
     }
 
     /* ----- talking to the backend ----- */
@@ -1598,9 +1880,12 @@ if (chatApp) {
 
             messages = data;
             if (changed) { renderMessages(forceBottom); }
-            notify("");
+            lastChatError = "";
         } catch (error) {
-            notify(error.message, "error");
+            if (error.message !== lastChatError) {
+                lastChatError = error.message;
+                notify(error.message, "error");
+            }
         }
     }
 
@@ -1668,10 +1953,26 @@ if (chatApp) {
             }
         }
 
+        // One plain sentence: whose move is it next?
+        let nextStep = "";
+        if (c.kind === "borrow") {
+            if (c.status === "pending") {
+                nextStep = c.owner ? "Next: approve or decline this request."
+                                   : "Waiting for the owner to approve your request.";
+            } else if (c.status === "approved") {
+                nextStep = c.owner ? "Next: arrange the handover, then mark it handed over."
+                                   : "Approved. Arrange pickup with the owner.";
+            } else if (c.status === "active" && c.terms !== "giveaway") {
+                nextStep = c.owner ? "With the borrower now. Mark returned when you get it back."
+                                   : "You have this item. Return it by the due date in Tracking.";
+            }
+        }
+
         threadContext.innerHTML =
             '<strong>' + escapeHtml(c.about) + '</strong>' +
             '<span class="status status-' + escapeHtml(c.status) + '">' + escapeHtml(statusLabel(c)) + '</span>' +
-            (actions ? '<span class="spacer"></span>' + actions : '');
+            (actions ? '<span class="spacer"></span>' + actions : '') +
+            (nextStep ? '<span class="next-step">' + escapeHtml(nextStep) + '</span>' : '');
     }
 
     function bubble(m) {
@@ -1757,7 +2058,8 @@ if (chatApp) {
         if (!button || !c || c.kind !== "borrow") { return; }
 
         const action = button.dataset.act;
-        button.disabled = true;
+        if (!confirmAction(action, c.terms)) { return; }
+        const restore = setBusy(button, "Working\u2026");
 
         try {
             await api("/requests/" + c.id, {
@@ -1770,7 +2072,7 @@ if (chatApp) {
             notify(doneText[action], "success");
         } catch (error) {
             notify(error.message, "error");
-            button.disabled = false;
+            restore();
         }
     });
 
@@ -1784,8 +2086,7 @@ if (chatApp) {
         if (!text || !c) { return; }
 
         const key = activeKey;
-        const sendButton = chatForm.querySelector("button[type=submit]");
-        sendButton.disabled = true;
+        const restore = setBusy(chatForm.querySelector("button[type=submit]"), "Sending\u2026");
 
         try {
             const sent = await api(messagesPath(c), {
@@ -1802,9 +2103,12 @@ if (chatApp) {
         } catch (error) {
             notify(error.message, "error");
         } finally {
-            sendButton.disabled = false;
+            restore();
         }
     });
+
+    chatInput.maxLength = 1000;
+    chatInput.setAttribute("enterkeyhint", "send");
 
     searchInput.addEventListener("input", function () {
         query = searchInput.value;
@@ -1842,9 +2146,8 @@ if (chatApp) {
         try {
             await loadConversations();
         } catch (error) {
-            list.innerHTML = "";
-            noConversations.textContent = error.message;
-            noConversations.hidden = false;
+            noConversations.hidden = true;
+            showLoadError(list, error.message, start);
             return;
         }
 
@@ -1911,12 +2214,13 @@ if (profileApp) {
     }
 
     function noticeHtml() {
-        return '<p class="community-notice ' + notice.type + '" role="status"' +
-               (notice.text ? '' : ' hidden') + '>' + escapeHtml(notice.text) + '</p>';
+        // Feedback goes through toasts now; this stays as an anchor.
+        return '<p class="community-notice" role="status" hidden></p>';
     }
 
     function say(text, type) {
         notice = { text: text, type: type || "" };
+        if (text) { toast(text, type); }
     }
 
     /* ----- pieces of the page ----- */
@@ -2059,7 +2363,7 @@ if (profileApp) {
             document.title = profile.name + " | ShareKart";
             render();
         } catch (error) {
-            profileApp.innerHTML = '<p class="community-notice error">' + escapeHtml(error.message) + '</p>';
+            showLoadError(profileApp, error.message, start);
         }
     }
 
@@ -2069,12 +2373,11 @@ if (profileApp) {
         const name = document.getElementById("pName").value.trim();
 
         if (!name) {
-            showMessage(message, "Please enter your name.", "error");
+            markInvalid(document.getElementById("pName"), message, "Please enter your name.");
             return;
         }
 
-        const button = form.querySelector("button[type=submit]");
-        button.disabled = true;
+        const restore = setBusy(form.querySelector("button[type=submit]"), "Saving\u2026");
 
         try {
             const saved = await api("/me/profile", {
@@ -2102,28 +2405,30 @@ if (profileApp) {
             }
         } catch (error) {
             showMessage(message, error.message, "error");
-            button.disabled = false;
+            restore();
         }
     }
 
-    async function requestItem(id) {
+    async function requestItem(id, button) {
         const text = window.prompt("Add a short message for the owner (optional):", "");
         if (text === null) { return; }
+        const restore = setBusy(button, "Sending\u2026");
         try {
             const created = await api("/posts/" + id + "/requests", {
                 method: "POST",
                 body: JSON.stringify({ message: text.trim() || null })
             });
             window.location.href = "messages.html#r" + created.id;
+            return;
         } catch (error) {
             say(error.message, "error");
-            render();
-            window.scrollTo({ top: 0, behavior: "smooth" });
+            restore();
         }
     }
 
-    async function deletePost(id) {
+    async function deletePost(id, button) {
         if (!window.confirm("Delete this post? This cannot be undone.")) { return; }
+        const restore = setBusy(button, "Deleting\u2026");
         try {
             await api("/posts/" + id, { method: "DELETE" });
             posts = (await api("/users/" + profile.id + "/posts")) || [];
@@ -2131,10 +2436,11 @@ if (profileApp) {
             say("Post deleted.", "success");
         } catch (error) {
             say(error.message, "error");
+            restore();
+            return;
         }
         render();
         say("");
-        window.scrollTo({ top: 0, behavior: "smooth" });
     }
 
     /* ----- events ----- */
@@ -2148,8 +2454,8 @@ if (profileApp) {
 
         if (act === "edit-profile") { editing = true; render(); document.getElementById("pName").focus(); }
         if (act === "cancel-edit") { editing = false; render(); }
-        if (act === "borrow") { requestItem(Number(button.dataset.id)); }
-        if (act === "delete-post") { deletePost(Number(button.dataset.id)); }
+        if (act === "borrow") { requestItem(Number(button.dataset.id), button); }
+        if (act === "delete-post") { deletePost(Number(button.dataset.id), button); }
     });
 
     profileApp.addEventListener("submit", function (event) {
@@ -2209,9 +2515,10 @@ if (trackingApp) {
     let activeTab = "borrowing";
 
     function notify(text, type) {
-        noticeEl.textContent = text || "";
-        noticeEl.className = "community-notice " + (type || "");
-        noticeEl.hidden = !text;
+        // Toasts float above the page, so feedback is visible
+        // wherever the user has scrolled to.
+        noticeEl.hidden = true;
+        if (text) { toast(text, type); }
     }
 
     function tabOf(r) {
@@ -2262,7 +2569,7 @@ if (trackingApp) {
         if (r.i_am_owner && r.status === "pending") {
             if (r.terms === "lend" || r.terms === "rent") {
                 html += '<label class="track-days">Days ' +
-                    '<input type="number" min="1" max="90" value="7" ' +
+                    '<input type="number" min="1" max="90" value="7" inputmode="numeric" ' +
                     'data-days-for="' + r.id + '" aria-label="Borrow period in days">' +
                     '</label>';
             }
@@ -2284,6 +2591,47 @@ if (trackingApp) {
         return '<div class="track-actions">' + html + '</div>';
     }
 
+    // "Due today", "Due in 3 days", "2 days overdue" - calendar days,
+    // so it matches how people actually think about return dates.
+    function relativeDue(r) {
+        if (!r.due_at || r.status !== "active") { return ""; }
+        let text = String(r.due_at);
+        if (!/[zZ]|[+-]\d\d:?\d\d$/.test(text)) { text += "Z"; }
+        const due = new Date(text);
+        const startOfDay = function (d) {
+            return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+        };
+        const days = Math.round((startOfDay(due) - startOfDay(new Date())) / 86400000);
+        if (days < 0) {
+            const n = -days;
+            return n + (n === 1 ? " day overdue" : " days overdue");
+        }
+        if (days === 0) { return "Due today"; }
+        if (days === 1) { return "Due tomorrow"; }
+        return "Due in " + days + " days";
+    }
+
+    // One plain sentence: whose move is it next?
+    function nextStep(r) {
+        if (r.status === "pending") {
+            return r.i_am_owner ? "Next: approve or decline this request."
+                                : "Waiting for the owner to approve your request.";
+        }
+        if (r.status === "approved") {
+            return r.i_am_owner ? "Next: arrange the handover, then mark it handed over."
+                                : "Approved. Arrange pickup with the owner.";
+        }
+        if (r.status === "active" && r.terms !== "giveaway") {
+            if (r.is_overdue) {
+                return r.i_am_owner ? "Overdue. Follow up with the borrower in chat."
+                                    : "Overdue. Please return it or message the owner.";
+            }
+            return r.i_am_owner ? "With the borrower now. Mark returned when you get it back."
+                                : "You have this item. Return it by the due date.";
+        }
+        return "";
+    }
+
     function card(r) {
         const who = r.i_am_owner
             ? "Requested by " + r.other_name
@@ -2291,7 +2639,8 @@ if (trackingApp) {
 
         let facts = "";
         if (r.due_at && r.status === "active") {
-            facts += '<span>Due back <strong>' + escapeHtml(formatDate(r.due_at)) + '</strong></span>';
+            facts += '<span><strong>' + escapeHtml(relativeDue(r)) + '</strong> (' +
+                escapeHtml(formatDate(r.due_at)) + ')</span>';
         }
         if (r.duration_days) {
             facts += '<span>Period <strong>' + r.duration_days + (r.duration_days === 1 ? " day" : " days") + '</strong></span>';
@@ -2311,10 +2660,11 @@ if (trackingApp) {
                 (r.is_overdue ? '<span class="status status-overdue">Overdue</span>' : '') +
             '</div>' +
             (r.is_overdue
-                ? '<p class="track-overdue">This item is past its due date' +
-                  (r.due_at ? ' (' + escapeHtml(formatDate(r.due_at)) + ')' : '') +
+                ? '<p class="track-overdue">' + escapeHtml(relativeDue(r)) +
+                  (r.due_at ? ' \u2014 was due ' + escapeHtml(formatDate(r.due_at)) : '') +
                   '. ' + (r.i_am_owner ? 'Follow up with the borrower.' : 'Please return it or message the owner.') + '</p>'
                 : '') +
+            (nextStep(r) ? '<p class="next-step">' + escapeHtml(nextStep(r)) + '</p>' : '') +
             (facts ? '<div class="track-facts">' + facts + '</div>' : '') +
             timeline(r) +
             actions(r) +
@@ -2370,6 +2720,8 @@ if (trackingApp) {
 
         const action = button.dataset.act;
         const id = Number(button.dataset.id);
+        const request = requests.find(function (r) { return r.id === id; });
+        if (!confirmAction(action, request && request.terms)) { return; }
         const body = { action: action };
 
         if (action === "approve") {
@@ -2378,14 +2730,16 @@ if (trackingApp) {
                 const days = Number(daysInput.value);
                 if (!Number.isInteger(days) || days < 1 || days > 90) {
                     notify("Borrow period must be between 1 and 90 days.", "error");
+                    daysInput.setAttribute("aria-invalid", "true");
                     daysInput.focus();
+                    daysInput.select();
                     return;
                 }
                 body.duration_days = days;
             }
         }
 
-        button.disabled = true;
+        const restore = setBusy(button, "Working\u2026");
         try {
             await api("/requests/" + id, {
                 method: "PATCH",
@@ -2395,13 +2749,18 @@ if (trackingApp) {
             notify(doneText[action], "success");
         } catch (error) {
             notify(error.message, "error");
-            button.disabled = false;
+            restore();
         }
     });
 
-    listEl.innerHTML = '<p class="note">Loading your requests...</p>';
-    load().catch(function (error) {
-        listEl.innerHTML = "";
-        notify(error.message, "error");
-    });
+    async function start() {
+        listEl.innerHTML = '<p class="note">Loading your requests...</p>';
+        try {
+            await load();
+        } catch (error) {
+            emptyEl.hidden = true;
+            showLoadError(listEl, error.message, start);
+        }
+    }
+    start();
 }
