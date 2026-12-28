@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Track items you are borrowing, lending and have finished with on ShareKart">
+
+    <title>Tracking | ShareKart</title>
+
+    <!-- CSS -->
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/home.css">
+    <link rel="stylesheet" href="css/pages.css">
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest" defer></script>
+
+    <!-- JavaScript -->
+    <script src="js/script.js?v=20261228-tracking" defer></script>
+</head>
+
+<body class="tracking-page">
+
+    <header class="topbar">
+
+        <a class="logo" href="index.html">ShareKart</a>
+
+        <div class="topbar-actions">
+            <a class="icon-button" href="#" aria-label="Notifications">
+                <i data-lucide="bell"></i>
+            </a>
+            <div class="user-menu">
+                <button type="button" class="avatar avatar-lg" id="userMenuButton"
+                        aria-label="Your account" aria-haspopup="true" aria-expanded="false">U</button>
+                <div class="menu-panel" id="userMenuPanel" hidden>
+                    <p class="menu-name" id="menuName"></p>
+                    <p class="menu-email" id="menuEmail"></p>
+                    <a href="profile.html">My profile</a>
+                    <a href="tracking.html">Tracking</a>
+                    <a href="login.html">Sign out</a>
+                </div>
+            </div>
+        </div>
+
+    </header>
+
+    <div class="layout">
+
+        <aside class="sidebar">
+            <nav class="account-links" aria-label="Menu">
+                <p class="sidebar-title">Menu</p>
+                <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+                <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+                <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+                <a href="tracking.html"><i data-lucide="package-check"></i><span>Tracking</span></a>
+                <a href="profile.html"><i data-lucide="user"></i><span>My profile</span></a>
+                <a href="login.html"><i data-lucide="log-out"></i><span>Sign out</span></a>
+            </nav>
+        </aside>
+
+        <!-- The tracking lists are drawn here by js/script.js (section 9) -->
+        <main class="content" id="trackingApp">
+            <div class="content-head">
+                <h1>Tracking</h1>
+                <p id="trackingCount" aria-live="polite"></p>
+            </div>
+            <p class="content-sub">
+                Every request you are part of: what stage it is at, when it is
+                due back, and what needs to happen next.
+            </p>
+            <p id="trackingNotice" class="community-notice" role="status" hidden></p>
+            <div class="tabs" id="trackingTabs" role="tablist" aria-label="Tracking lists"></div>
+            <section id="trackingList" class="tracking-list" aria-label="Tracked requests"></section>
+            <p id="trackingEmpty" class="empty-state" hidden></p>
+        </main>
+
+    </div>
+
+    <nav class="bottom-nav" aria-label="Main">
+        <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+        <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+        <a href="index.html" class="bottom-post" aria-label="Share an item"><i data-lucide="plus"></i></a>
+        <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+        <a href="profile.html"><i data-lucide="user"></i><span>Profile</span></a>
+    </nav>
+
+</body>
+</html>

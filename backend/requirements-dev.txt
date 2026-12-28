@@ -1,0 +1,4 @@
+# Extra packages needed only to run the tests (not in production).
+# Install with: pip install -r requirements.txt -r requirements-dev.txt
+pytest==9.2.0
+httpx==0.29.0

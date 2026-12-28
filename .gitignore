@@ -1,3 +1,23 @@
-venv/
-__pycache__/
+# Secrets and local config — never commit these
 .env
+backend/.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local databases
+*.db
+*.sqlite3
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Node (if tooling is added later)
+node_modules/

@@ -80,6 +80,10 @@ class BorrowRequestCreate(BaseModel):
 
 class BorrowAction(BaseModel):
     action: Literal["approve", "decline", "handover", "return", "cancel"]
+    # Only used by "approve" for lend/rent: how many days the item is
+    # borrowed for. Optional so older clients (the messages page) keep
+    # working; the server falls back to a default when it is missing.
+    duration_days: Optional[int] = Field(default=None, ge=1, le=90)
 
 class BorrowRequestOut(BaseModel):
     id: int
@@ -91,6 +95,15 @@ class BorrowRequestOut(BaseModel):
     other_name: str
     i_am_owner: bool
     created_at: datetime
+    # Tracking fields (null until that stage happens)
+    approved_at: Optional[datetime] = None
+    handed_over_at: Optional[datetime] = None
+    due_at: Optional[datetime] = None
+    returned_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    duration_days: Optional[int] = None
+    total_price: Optional[float] = None
+    is_overdue: bool = False   # computed: active and past its due date
 
 
 class HelpOfferCreate(BaseModel):

@@ -4,6 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import text, func, or_
 from sqlalchemy.orm import Session
 import jwt
+from datetime import datetime, timedelta, timezone
 
 import models
 import schemas
@@ -11,6 +12,43 @@ import security
 from database import engine, Base, get_db
 
 Base.metadata.create_all(bind=engine)
+
+
+def ensure_tracking_columns():
+    """Add the tracking columns to an existing borrow_requests table.
+
+    create_all() above creates tables that do not exist yet, but it never
+    changes a table that already exists. The live Neon database was created
+    before tracking, so its borrow_requests table is missing the new
+    columns. This tiny migration adds them in place (existing rows keep
+    their data; the new columns start as NULL).
+
+    "ADD COLUMN IF NOT EXISTS" makes it safe to run on every startup:
+    once the columns exist, each statement does nothing. On SQLite (local
+    dev and tests) create_all already made the full table, so we skip it.
+
+    A bigger project would use Alembic for versioned migrations; this is
+    the smallest honest version of the same idea.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    columns = {
+        "approved_at": "TIMESTAMPTZ",
+        "handed_over_at": "TIMESTAMPTZ",
+        "due_at": "TIMESTAMPTZ",
+        "returned_at": "TIMESTAMPTZ",
+        "completed_at": "TIMESTAMPTZ",
+        "duration_days": "INTEGER",
+        "total_price": "NUMERIC(10, 2)",
+    }
+    with engine.begin() as conn:
+        for name, sql_type in columns.items():
+            conn.execute(text(
+                f"ALTER TABLE borrow_requests ADD COLUMN IF NOT EXISTS {name} {sql_type}"
+            ))
+
+
+ensure_tracking_columns()
 
 app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
 
@@ -26,6 +64,12 @@ app.add_middleware(
 @app.get("/")
 def home():
     return {"message": "ShareKart is running"}
+
+@app.get("/healthz")
+def healthz():
+    # Liveness check for Render/monitoring: is the process up?
+    # (Use /db-check to verify the database connection separately.)
+    return {"status": "ok"}
 
 @app.get("/about")
 def about():
@@ -363,6 +407,8 @@ def list_community_posts(community_id: int,
 # ---------------------------------------------------------
 
 # action -> (who may do it, stages it is allowed from, stage it moves to)
+# One exception: handing over a giveaway moves to "completed", not
+# "active", because there is nothing to return. See act_on_request.
 TRANSITIONS = {
     "approve":  ("owner",     ("pending",),            "approved"),
     "decline":  ("owner",     ("pending",),            "declined"),
@@ -371,10 +417,25 @@ TRANSITIONS = {
     "return":   ("owner",     ("active",),             "returned"),
 }
 
+# Borrow period used when the owner approves without choosing one
+# (for example from the messages page, which has no duration input).
+DEFAULT_DURATION_DAYS = 7
+
 
 def request_to_dict(r, viewer):
     i_am_owner = r.post.author_id == viewer.id
     other = r.requester if i_am_owner else r.post.author
+    # Overdue is derived, not stored: an item that is out (active) and
+    # past its due date. SQLite hands back timezone-naive datetimes, so
+    # treat a missing timezone as UTC before comparing.
+    due_at = r.due_at
+    if due_at is not None and due_at.tzinfo is None:
+        due_at = due_at.replace(tzinfo=timezone.utc)
+    is_overdue = (
+        r.status == "active"
+        and due_at is not None
+        and due_at < datetime.now(timezone.utc)
+    )
     return {
         "id": r.id,
         "post_id": r.post_id,
@@ -385,6 +446,15 @@ def request_to_dict(r, viewer):
         "other_name": other.name,
         "i_am_owner": i_am_owner,
         "created_at": r.created_at,
+        # Tracking fields for the timeline (null until that stage happens)
+        "approved_at": r.approved_at,
+        "handed_over_at": r.handed_over_at,
+        "due_at": r.due_at,
+        "returned_at": r.returned_at,
+        "completed_at": r.completed_at,
+        "duration_days": r.duration_days,
+        "total_price": float(r.total_price) if r.total_price is not None else None,
+        "is_overdue": is_overdue,
     }
 
 
@@ -394,6 +464,9 @@ def update_post_status(req, post):
         post.status = "reserved"
     elif req.status == "active":
         post.status = "given" if post.terms == "giveaway" else "lent"
+    elif req.status == "completed":
+        # Giveaway handed over: the item is gone for good
+        post.status = "given"
     elif req.status == "returned":
         post.status = "open"
     elif req.status in ("cancelled", "declined") and post.status == "reserved":
@@ -468,6 +541,40 @@ def act_on_request(request_id: int,
         raise HTTPException(status_code=409, detail="This item is no longer available")
     if data.action == "return" and post.terms == "giveaway":
         raise HTTPException(status_code=409, detail="Giveaways are not returned")
+
+    # Stamp the tracking fields for this stage. "now" is timezone-aware
+    # UTC; the frontend formats it in the viewer's local time.
+    now = datetime.now(timezone.utc)
+
+    if data.action == "approve":
+        req.approved_at = now
+        if post.terms in ("lend", "rent"):
+            # Agree the borrow period now; the due date itself is only
+            # set at handover, when the clock actually starts.
+            req.duration_days = data.duration_days or DEFAULT_DURATION_DAYS
+            if post.terms == "rent" and post.price is not None:
+                # Snapshot the total (price per day x days) so editing
+                # the post later cannot change an agreed rental.
+                req.total_price = post.price * req.duration_days
+        # Giveaways have no period, no due date and no price.
+
+    elif data.action == "handover":
+        req.handed_over_at = now
+        if post.terms == "giveaway":
+            # Nothing comes back, so the transaction ends here.
+            new_status = "completed"
+            req.completed_at = now
+        else:
+            # Requests approved before tracking existed have no agreed
+            # period; fall back to the default so they still get a due date.
+            if not req.duration_days:
+                req.duration_days = DEFAULT_DURATION_DAYS
+                if post.terms == "rent" and req.total_price is None and post.price is not None:
+                    req.total_price = post.price * req.duration_days
+            req.due_at = now + timedelta(days=req.duration_days)
+
+    elif data.action == "return":
+        req.returned_at = now
 
     req.status = new_status
     update_post_status(req, post)
@@ -726,12 +833,12 @@ def profile_to_dict(user, viewer, db):
     lent_count = (db.query(models.BorrowRequest)
                     .join(models.Post, models.Post.id == models.BorrowRequest.post_id)
                     .filter(models.Post.author_id == user.id,
-                            models.BorrowRequest.status.in_(["active", "returned"]))
+                            models.BorrowRequest.status.in_(["active", "returned", "completed"]))
                     .count())
 
     borrowed_count = db.query(models.BorrowRequest).filter(
         models.BorrowRequest.requester_id == user.id,
-        models.BorrowRequest.status.in_(["active", "returned"]),
+        models.BorrowRequest.status.in_(["active", "returned", "completed"]),
     ).count()
 
     is_me = user.id == viewer.id

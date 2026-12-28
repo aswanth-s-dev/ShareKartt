@@ -17,6 +17,18 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    # The key that signs login tokens (JWTs) must come from the
+    # environment, never from code: anyone who can read the repo could
+    # otherwise forge a token for any user. Generate one with:
+    #   python -c "import secrets; print(secrets.token_hex(32))"
+    # Locally put it in backend/.env; on Render set it in the API
+    # service's Environment tab. Changing it logs everyone out.
+    raise RuntimeError(
+        "SECRET_KEY is not set. Generate one with "
+        "'python -c \"import secrets; print(secrets.token_hex(32))\"' and set "
+        "it in backend/.env (local) or the Render Environment tab (production)."
+    )
 ALGORITHM = "HS256"
 ACCESS_TOKEN_MINUTES = 60
 

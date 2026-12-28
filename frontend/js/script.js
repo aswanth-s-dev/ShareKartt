@@ -124,7 +124,7 @@ async function api(path, options = {}) {
 }
 
 // Pages that need a login
-const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html"];
+const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html"];
 const currentPage = window.location.pathname.split("/").pop() || "index.html";
 
 if (protectedPages.includes(currentPage) && !getToken()) {
@@ -1421,6 +1421,7 @@ if (chatApp) {
         approved: "Approved",
         active: "Handed over",
         returned: "Returned",
+        completed: "Completed",
         declined: "Declined",
         cancelled: "Cancelled",
         offer: "Offer to help"
@@ -2127,4 +2128,247 @@ if (profileApp) {
     window.addEventListener("hashchange", start);
 
     start();
+}
+
+
+/* =========================
+   9. TRACKING PAGE (tracking.html)
+   One list from GET /me/requests, split into three tabs:
+     Borrowing = I asked for the item, still in progress
+     Lending   = someone asked me, still in progress
+     History   = returned / completed / declined / cancelled
+   Each card shows the timeline and the next action for my role.
+========================= */
+
+const trackingApp = document.getElementById("trackingApp");
+
+if (trackingApp) {
+
+    const statusText = {
+        pending: "Pending approval",
+        approved: "Approved",
+        active: "Handed over",
+        returned: "Returned",
+        completed: "Completed",
+        declined: "Declined",
+        cancelled: "Cancelled"
+    };
+
+    const termsText = { lend: "Lend", rent: "Rent", giveaway: "Giveaway" };
+
+    const doneText = {
+        approve: "Request approved.",
+        decline: "Request declined.",
+        handover: "Marked as handed over.",
+        return: "Marked as returned.",
+        cancel: "Request cancelled."
+    };
+
+    const historyStatuses = ["returned", "completed", "declined", "cancelled"];
+
+    const tabsEl = document.getElementById("trackingTabs");
+    const listEl = document.getElementById("trackingList");
+    const emptyEl = document.getElementById("trackingEmpty");
+    const noticeEl = document.getElementById("trackingNotice");
+    const countEl = document.getElementById("trackingCount");
+
+    let requests = [];        // everything from GET /me/requests
+    let activeTab = "borrowing";
+
+    function notify(text, type) {
+        noticeEl.textContent = text || "";
+        noticeEl.className = "community-notice " + (type || "");
+        noticeEl.hidden = !text;
+    }
+
+    function tabOf(r) {
+        if (historyStatuses.includes(r.status)) { return "history"; }
+        return r.i_am_owner ? "lending" : "borrowing";
+    }
+
+    function statusLabel(r) {
+        // A finished giveaway reads "Given" rather than "Completed"
+        if (r.status === "completed" && r.terms === "giveaway") { return "Given"; }
+        if (r.status === "active" && r.terms === "giveaway") { return "Given"; }
+        return statusText[r.status] || r.status;
+    }
+
+    function money(amount) {
+        return "₹" + Number(amount).toLocaleString("en-IN", {
+            minimumFractionDigits: Number(amount) % 1 ? 2 : 0,
+            maximumFractionDigits: 2
+        });
+    }
+
+    // One timeline step: label + date, or a dimmed "not yet" step
+    function step(label, iso) {
+        return '<li class="track-step' + (iso ? " done" : "") + '">' +
+            '<span class="track-dot" aria-hidden="true"></span>' +
+            '<span class="track-step-label">' + escapeHtml(label) + '</span>' +
+            '<span class="track-step-date">' + (iso ? escapeHtml(formatDate(iso)) : "—") + '</span>' +
+            '</li>';
+    }
+
+    function timeline(r) {
+        let steps = step("Requested", r.created_at) +
+            step("Approved", r.approved_at) +
+            step("Handed over", r.handed_over_at);
+        if (r.terms === "giveaway") {
+            steps += step("Completed", r.completed_at);
+        } else {
+            steps += step("Due", r.due_at) + step("Returned", r.returned_at);
+        }
+        return '<ol class="track-timeline">' + steps + '</ol>';
+    }
+
+    // The buttons this person may press right now (same rules as the
+    // backend TRANSITIONS table; the server still checks every action)
+    function actions(r) {
+        let html = "";
+
+        if (r.i_am_owner && r.status === "pending") {
+            if (r.terms === "lend" || r.terms === "rent") {
+                html += '<label class="track-days">Days ' +
+                    '<input type="number" min="1" max="90" value="7" ' +
+                    'data-days-for="' + r.id + '" aria-label="Borrow period in days">' +
+                    '</label>';
+            }
+            html += '<button type="button" class="mini-btn primary" data-act="approve" data-id="' + r.id + '">Approve</button>' +
+                '<button type="button" class="mini-btn" data-act="decline" data-id="' + r.id + '">Decline</button>';
+        }
+        if (r.i_am_owner && r.status === "approved") {
+            html += '<button type="button" class="mini-btn primary" data-act="handover" data-id="' + r.id + '">' +
+                (r.terms === "giveaway" ? "Mark as given" : "Mark as handed over") + '</button>';
+        }
+        if (r.i_am_owner && r.status === "active" && r.terms !== "giveaway") {
+            html += '<button type="button" class="mini-btn primary" data-act="return" data-id="' + r.id + '">Mark as returned</button>';
+        }
+        if (!r.i_am_owner && (r.status === "pending" || r.status === "approved")) {
+            html += '<button type="button" class="mini-btn" data-act="cancel" data-id="' + r.id + '">Cancel request</button>';
+        }
+
+        html += '<a class="mini-btn" href="messages.html#r' + r.id + '">Chat</a>';
+        return '<div class="track-actions">' + html + '</div>';
+    }
+
+    function card(r) {
+        const who = r.i_am_owner
+            ? "Requested by " + r.other_name
+            : "Owner: " + r.other_name;
+
+        let facts = "";
+        if (r.due_at && r.status === "active") {
+            facts += '<span>Due back <strong>' + escapeHtml(formatDate(r.due_at)) + '</strong></span>';
+        }
+        if (r.duration_days) {
+            facts += '<span>Period <strong>' + r.duration_days + (r.duration_days === 1 ? " day" : " days") + '</strong></span>';
+        }
+        if (r.total_price !== null && r.total_price !== undefined) {
+            facts += '<span>Total <strong>' + escapeHtml(money(r.total_price)) + '</strong></span>';
+        }
+
+        return '<article class="track-card">' +
+            '<div class="track-head">' +
+                '<div class="grow">' +
+                    '<h2>' + escapeHtml(r.post_title) + '</h2>' +
+                    '<p class="note">' + escapeHtml(termsText[r.terms] || r.terms || "") +
+                        ' · ' + escapeHtml(who) + '</p>' +
+                '</div>' +
+                '<span class="status status-' + escapeHtml(r.status) + '">' + escapeHtml(statusLabel(r)) + '</span>' +
+                (r.is_overdue ? '<span class="status status-overdue">Overdue</span>' : '') +
+            '</div>' +
+            (r.is_overdue
+                ? '<p class="track-overdue">This item is past its due date' +
+                  (r.due_at ? ' (' + escapeHtml(formatDate(r.due_at)) + ')' : '') +
+                  '. ' + (r.i_am_owner ? 'Follow up with the borrower.' : 'Please return it or message the owner.') + '</p>'
+                : '') +
+            (facts ? '<div class="track-facts">' + facts + '</div>' : '') +
+            timeline(r) +
+            actions(r) +
+            '</article>';
+    }
+
+    function render() {
+        const counts = { borrowing: 0, lending: 0, history: 0 };
+        requests.forEach(function (r) { counts[tabOf(r)] += 1; });
+
+        tabsEl.innerHTML = ["borrowing", "lending", "history"].map(function (tab) {
+            const label = tab.charAt(0).toUpperCase() + tab.slice(1);
+            return '<button type="button" role="tab" class="tab' + (tab === activeTab ? " active" : "") +
+                '" data-tab="' + tab + '" aria-selected="' + (tab === activeTab) + '">' +
+                label + ' (' + counts[tab] + ')</button>';
+        }).join("");
+
+        const visible = requests.filter(function (r) { return tabOf(r) === activeTab; });
+        // Overdue first, then the rest in the server's newest-first order
+        visible.sort(function (a, b) { return (b.is_overdue ? 1 : 0) - (a.is_overdue ? 1 : 0); });
+
+        listEl.innerHTML = visible.map(card).join("");
+        countEl.textContent = visible.length
+            ? visible.length + (visible.length === 1 ? " item" : " items")
+            : "";
+
+        emptyEl.textContent = {
+            borrowing: "Nothing here yet. When you request an item, it shows up here until it is returned.",
+            lending: "Nothing here yet. When someone requests one of your items, it shows up here.",
+            history: "No finished requests yet. Returned, given, declined and cancelled items land here."
+        }[activeTab];
+        emptyEl.hidden = visible.length !== 0;
+        renderIcons();
+    }
+
+    async function load() {
+        requests = (await api("/me/requests")) || [];
+        render();
+    }
+
+    tabsEl.addEventListener("click", function (event) {
+        const button = event.target.closest("button[data-tab]");
+        if (!button) { return; }
+        activeTab = button.dataset.tab;
+        notify("");
+        render();
+    });
+
+    // Approve / decline / hand over / return / cancel
+    listEl.addEventListener("click", async function (event) {
+        const button = event.target.closest("button[data-act]");
+        if (!button) { return; }
+
+        const action = button.dataset.act;
+        const id = Number(button.dataset.id);
+        const body = { action: action };
+
+        if (action === "approve") {
+            const daysInput = listEl.querySelector('[data-days-for="' + id + '"]');
+            if (daysInput) {
+                const days = Number(daysInput.value);
+                if (!Number.isInteger(days) || days < 1 || days > 90) {
+                    notify("Borrow period must be between 1 and 90 days.", "error");
+                    daysInput.focus();
+                    return;
+                }
+                body.duration_days = days;
+            }
+        }
+
+        button.disabled = true;
+        try {
+            await api("/requests/" + id, {
+                method: "PATCH",
+                body: JSON.stringify(body)
+            });
+            await load();
+            notify(doneText[action], "success");
+        } catch (error) {
+            notify(error.message, "error");
+            button.disabled = false;
+        }
+    });
+
+    listEl.innerHTML = '<p class="note">Loading your requests...</p>';
+    load().catch(function (error) {
+        listEl.innerHTML = "";
+        notify(error.message, "error");
+    });
 }

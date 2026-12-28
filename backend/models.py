@@ -65,6 +65,17 @@ class BorrowRequest(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+    # Tracking: one timestamp per stage of the transaction, so the
+    # tracking page can show a timeline. All start empty (NULL) and are
+    # stamped by PATCH /requests/{id} as the request moves along.
+    approved_at = Column(DateTime(timezone=True))     # owner approved
+    handed_over_at = Column(DateTime(timezone=True))  # item changed hands
+    due_at = Column(DateTime(timezone=True))          # lend/rent: return by this time
+    returned_at = Column(DateTime(timezone=True))     # lend/rent: item came back
+    completed_at = Column(DateTime(timezone=True))    # giveaway: handover finished it
+    duration_days = Column(Integer)                   # lend/rent period agreed at approval
+    total_price = Column(Numeric(10, 2))              # rent only: price x days, frozen at approval
+
     post = relationship("Post")
     requester = relationship("User")
 

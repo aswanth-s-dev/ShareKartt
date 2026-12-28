@@ -1,0 +1,165 @@
+# ShareKart
+
+A community platform for lending, renting, and giving away items. People
+post items they are willing to share, others request them, the two chat,
+and the request is tracked from approval through handover to return (or,
+for giveaways, completion). There are also communities (college, hostel,
+department, club, neighbourhood) with their own member-only posts, and
+"request" posts where people ask for help and others offer it.
+
+Built as a BCA team project: plain HTML/CSS/JavaScript frontend, Python
+FastAPI backend, PostgreSQL database.
+
+**Live:** frontend <https://sharekart.onrender.com> ·
+API <https://sharekart-api.onrender.com> (interactive docs at `/docs`)
+
+## Architecture
+
+```text
+Browser (static HTML/CSS/JS, frontend/)
+   |  fetch() with Authorization: Bearer <JWT>
+   v
+FastAPI API (backend/main.py)  -- SQLAlchemy -->  PostgreSQL (Neon)
+```
+
+- **Frontend** (`frontend/`): static pages — `index.html` (feed),
+  `communities.html`, `messages.html` (chat per request/offer),
+  `tracking.html` (borrowing / lending / history), `profile.html`,
+  `login.html`, `register.html`. All logic is in `frontend/js/script.js`,
+  organised in numbered sections, one per page. The login token (JWT) is
+  kept in `localStorage` and sent as a Bearer header by the `api()`
+  helper.
+- **Backend** (`backend/`):
+  - `main.py` — every API route, plus the request state machine
+    (`TRANSITIONS`) and the startup column migration for tracking.
+  - `models.py` — SQLAlchemy tables: users, communities, posts,
+    community_members, borrow_requests, help_offers, messages,
+    offer_messages, user_profiles.
+  - `schemas.py` — Pydantic request/response shapes (validation).
+  - `security.py` — Argon2 password hashing, JWT issuing (`SECRET_KEY`
+    from the environment; the app refuses to start without it).
+  - `database.py` — engine/session from `DATABASE_URL` (also required).
+- **Database**: PostgreSQL on Neon in production; SQLite works locally
+  and is what the tests use.
+
+## Run it locally
+
+Backend (Python 3.12):
+
+```bash
+cd backend
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env            # then edit .env (see below)
+uvicorn main:app --reload --port 8000
+```
+
+Frontend: serve the `frontend/` folder with any static server, e.g.
+VS Code Live Server (port 5500) or:
+
+```bash
+cd frontend
+python -m http.server 5500
+```
+
+Then open <http://127.0.0.1:5500>. When the page is served from
+localhost, `script.js` talks to the API at `http://127.0.0.1:8000`;
+anywhere else it uses the deployed API. CORS in `main.py` allows the
+Live Server origins and the deployed frontend.
+
+### Environment variables
+
+Set in `backend/.env` locally, and in the Render dashboard in production.
+See `backend/.env.example`. **Never commit real values.**
+
+| Variable       | What it is                                                                 |
+| -------------- | -------------------------------------------------------------------------- |
+| `DATABASE_URL` | PostgreSQL connection string from Neon, or `sqlite:///./sharekart.db` locally |
+| `SECRET_KEY`   | Signs login tokens (JWTs). Generate: `python -c "import secrets; print(secrets.token_hex(32))"`. Changing it logs everyone out |
+
+The API fails fast at startup with a clear message if either is missing.
+
+## Tests
+
+```bash
+cd backend
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest tests/ -v
+```
+
+Tests run the real app (FastAPI `TestClient`) against a throwaway SQLite
+database and cover the tracking lifecycle, permissions, and invalid
+transitions. No production data or secrets are touched.
+
+## Deployment (Render + Neon)
+
+Two Render services, described in `render.yaml`:
+
+| Service         | Type   | Source      | Build / start                                                        |
+| --------------- | ------ | ----------- | -------------------------------------------------------------------- |
+| `sharekart`     | static | `frontend/` | publish as-is, no build step                                          |
+| `sharekart-api` | Python | `backend/`  | `pip install -r requirements.txt`, then `uvicorn main:app --host 0.0.0.0 --port $PORT` |
+
+- The API needs `DATABASE_URL` (Neon) and `SECRET_KEY` set in its Render
+  **Environment** tab. `/healthz` is the health-check path.
+- The live services were created by hand in the dashboard; `render.yaml`
+  documents them. Don't apply it as a fresh Blueprint while they exist,
+  or Render creates duplicates.
+- **Database changes:** `create_all()` creates missing tables but never
+  alters existing ones. `ensure_tracking_columns()` in `main.py` runs at
+  startup and adds the tracking columns to `borrow_requests` with
+  `ADD COLUMN IF NOT EXISTS` (PostgreSQL only, safe to re-run, no data
+  loss). Future schema changes should follow the same pattern or move to
+  Alembic.
+- **Frontend caching:** pages load `js/script.js?v=<version>`. Bump that
+  version string on every page whenever `script.js` changes, or browsers
+  may keep serving the old file.
+
+## Tracking state machine
+
+Every borrow request (`borrow_requests` row) moves through these stages.
+Only the named person may perform each action; anything else is rejected
+(403 wrong person, 409 wrong stage).
+
+```text
+                 approve (owner)        handover (owner)       return (owner)
+  pending  ───────────────────▶ approved ─────────────▶ active ─────────────▶ returned
+     │                             │                        (lend/rent)
+     │ decline (owner)             │ cancel (requester)
+     ▼                             ▼
+  declined                      cancelled
+
+  Giveaway: approved ──handover (owner)──▶ completed   (nothing to return)
+```
+
+Each stage stamps a timestamp used by the tracking page timeline:
+`approved_at`, `handed_over_at`, `due_at`, `returned_at`, `completed_at`.
+
+- **Approve** (lend/rent): the owner picks `duration_days` (1–90,
+  default 7). For rent, `total_price = price × duration_days` is frozen
+  at approval, so later post edits can't change an agreed rental.
+- **Handover** (lend/rent): `due_at = handed_over_at + duration_days`.
+  Giveaways go straight to `completed`.
+- **Overdue** is derived, not stored: `is_overdue` is true when a request
+  is `active` and `due_at` is in the past.
+- The post's own status follows along: `open → reserved` (approved) →
+  `lent`/`given` (handed over) → `open` again (returned), and back to
+  `open` if an approved request is cancelled.
+
+## Main API endpoints
+
+Auth: `POST /auth/register`, `POST /auth/login`, `GET /me`
+(all other endpoints need the Bearer token).
+
+| Area        | Endpoints |
+| ----------- | --------- |
+| Health      | `GET /healthz`, `GET /db-check` |
+| Posts       | `POST /posts`, `GET /posts?terms=&q=`, `DELETE /posts/{id}` |
+| Communities | `POST/GET /communities`, `POST /communities/{id}/join`, `GET/PATCH /communities/{id}/requests`, `POST/GET /communities/{id}/posts`, `GET /communities/{id}/members` |
+| Requests    | `POST /posts/{id}/requests`, `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel", "duration_days": 7}` |
+| Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
+| Chat        | `GET/POST /requests/{id}/messages`, `GET/POST /offers/{id}/messages` |
+| Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `GET /users/{id}/posts` |
+
+Full interactive documentation is at `/docs` on the running API.

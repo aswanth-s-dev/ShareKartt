@@ -1,0 +1,38 @@
+# Render Blueprint describing ShareKart's two existing services.
+#
+# NOTE: the live services (sharekart, sharekart-api) were created by hand
+# in the Render dashboard. This file documents that setup so it can be
+# recreated. Do NOT apply it as a new Blueprint while the hand-made
+# services exist, or Render will create duplicate services — instead,
+# keep the dashboard settings in sync with what is written here.
+#
+# Secrets are never written in this file: "sync: false" means the value
+# is set in the Render dashboard (Environment tab) and stays there.
+
+services:
+  # Static frontend: plain HTML/CSS/JS from frontend/, no build step.
+  - type: web
+    name: sharekart
+    runtime: static
+    rootDir: frontend
+    buildCommand: ""
+    staticPublishPath: .
+    autoDeploy: true
+
+  # API: FastAPI app from backend/, database on Neon (PostgreSQL).
+  - type: web
+    name: sharekart-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      # Neon connection string, set in the dashboard.
+      - key: DATABASE_URL
+        sync: false
+      # JWT signing key, set in the dashboard. The API refuses to start
+      # without it (see backend/security.py).
+      - key: SECRET_KEY
+        sync: false
