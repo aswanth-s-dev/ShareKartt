@@ -621,7 +621,7 @@ def set_session_cookie(response, request, user_id):
     return token
 
 
-@app.post("/auth/register", response_model=schemas.UserOut, status_code=201)
+@app.post("/auth/register", response_model=schemas.RegisteredUserOut, status_code=201)
 def register(user: schemas.UserCreate, request: Request,
              response: Response, db: Session = Depends(get_db)):
     email = user.email.lower()
@@ -644,10 +644,13 @@ def register(user: schemas.UserCreate, request: Request,
         db.rollback()
         raise HTTPException(status_code=409, detail="Email already registered")
     db.refresh(new_user)
-    # Registering signs you straight in (session cookie); the
-    # response shape is unchanged for API clients.
-    set_session_cookie(response, request, new_user.id)
-    return new_user
+    # Registering signs you straight in: session cookie for the
+    # browser, token in the body for Bearer clients and for
+    # browsers that block the cross-site cookie (Safari fallback).
+    token = set_session_cookie(response, request, new_user.id)
+    return {"id": new_user.id, "name": new_user.name,
+            "email": new_user.email, "avatar": None,
+            "access_token": token, "token_type": "bearer"}
 
 @app.post("/auth/login", response_model=schemas.Token)
 def login(data: schemas.LoginRequest, request: Request,

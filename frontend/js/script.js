@@ -255,22 +255,92 @@ function postLoginTarget() {
 // redirect as the previous user while a switch is in flight.
 let authAttemptStarted = false;
 
-// Confirm the session cookie actually stuck before treating sign-in
-// as done. If the browser blocked the cross-site cookie, login
-// "succeeds" but every page 401s into a misleading expired-loop;
-// say what really happened instead. Returns true when signed in.
-async function verifySessionCookie(messageEl) {
+// Hybrid session: the httpOnly cookie is preferred, but the
+// frontend and API are different *sites* (onrender.com is a public
+// suffix), so the cookie is third-party and Safari/iOS blocks it.
+// When the cookie does not stick, fall back to the Bearer token the
+// login response already returns, kept in localStorage and sent as
+// an Authorization header. Token presence == fallback mode; cookie
+// mode stores no token. (Proper fix: a custom domain so frontend
+// and API are same-site subdomains -- see README "Sessions".)
+let fallbackTokenMemory = null;
+function fallbackToken() {
+    try {
+        return localStorage.getItem("sharekart_token") || fallbackTokenMemory;
+    } catch (error) { return fallbackTokenMemory; }
+}
+function storeFallbackToken(token) {
+    fallbackTokenMemory = token;
+    try { localStorage.setItem("sharekart_token", token); }
+    catch (error) { /* memory copy: works until reload */ }
+}
+function clearFallbackToken() {
+    fallbackTokenMemory = null;
+    try { localStorage.removeItem("sharekart_token"); }
+    catch (error) { /* ignore */ }
+}
+// Authorization header for fetch options, only in fallback mode.
+function authHeaders() {
+    const token = fallbackToken();
+    return token ? { "Authorization": "Bearer " + token } : {};
+}
+
+// After login/register/Google: probe /me with the cookie only. If
+// the browser kept it, cookie mode (any stale fallback token is
+// dropped). If not, store the returned token and confirm it works
+// as Bearer. Sign-in simply succeeds either way; the user is never
+// told to change browser settings. Returns true when signed in.
+async function establishSession(token, messageEl) {
     try {
         const response = await fetchWithTimeout(API_URL + "/me", {
             credentials: "include"
         });
-        if (response.ok) { return true; }
-    } catch (error) { /* fall through to the message below */ }
-    const text = "Your browser blocked the session cookie, so sign-in " +
-        "cannot stick. Allow cookies for this site (or turn off strict " +
-        "tracking protection for it) and try again.";
+        if (response.ok) {
+            clearFallbackToken();
+            return true;
+        }
+    } catch (error) { /* try the token fallback below */ }
+    if (token) {
+        storeFallbackToken(token);
+        try {
+            const response = await fetchWithTimeout(API_URL + "/me", {
+                credentials: "include",
+                headers: authHeaders()
+            });
+            if (response.ok) {
+                console.info("ShareKart: session cookie blocked; " +
+                    "using Bearer-token fallback for this browser.");
+                return true;
+            }
+        } catch (error) { /* fall through to the message below */ }
+        clearFallbackToken();
+    }
+    const text = "Sign-in could not be completed. Please try again.";
     if (messageEl) { showMessage(messageEl, text, "error"); }
     else { toast(text, "error"); }
+    return false;
+}
+
+// "Already signed in?" probe for the login/register pages. Uses the
+// fallback token when present; an expired token is cleared and the
+// cookie gets its own chance. Resolves true when signed in.
+async function probeSession() {
+    const hadToken = Boolean(fallbackToken());
+    try {
+        const response = await fetchWithTimeout(API_URL + "/me", {
+            credentials: "include",
+            headers: authHeaders()
+        });
+        if (response.ok) { return true; }
+        if (response.status === 401 && hadToken) {
+            clearFallbackToken();
+            clearSignedIn();
+            const retry = await fetchWithTimeout(API_URL + "/me", {
+                credentials: "include"
+            });
+            return retry.ok;
+        }
+    } catch (error) { /* stay on the form */ }
     return false;
 }
 
@@ -652,9 +722,8 @@ async function handleGoogleCredential(credential, messageEl) {
         });
         const data = await response.json().catch(function () { return null; });
         if (response.ok && data && data.access_token) {
-            // The server set the httpOnly session cookie; verify the
-            // browser kept it before claiming success.
-            if (!(await verifySessionCookie(messageEl))) { return; }
+            // Cookie if the browser kept it, Bearer fallback if not.
+            if (!(await establishSession(data.access_token, messageEl))) { return; }
             markSignedIn();
             window.location.href = postLoginTarget();
             return;
@@ -1214,11 +1283,12 @@ function formatDate(iso) {
    AUTH: who is logged in?
 ========================= */
 
-// The session itself is an httpOnly cookie the page cannot read
-// (see the backend's session-cookie notes). All we keep locally is
-// a non-sensitive flag so protected pages know whether to bother
-// loading or go straight to login; the server still checks the
-// cookie on every request, so faking the flag gains nothing.
+// The session is an httpOnly cookie the page cannot read, or --
+// only where the browser blocks that cross-site cookie -- a Bearer
+// token in localStorage (see establishSession). Either way we also
+// keep a non-sensitive flag so protected pages know whether to
+// bother loading or go straight to login; the server still checks
+// the session on every request, so faking the flag gains nothing.
 // Storage can throw where it is blocked (sandboxed iframe, some
 // privacy modes); an unguarded throw here killed the whole script.
 // Fall back to a memory flag -- the cookie is the real session.
@@ -1237,6 +1307,7 @@ function markSignedIn() {
 }
 function clearSignedIn() {
     signedInMemory = false;
+    clearFallbackToken();
     try {
         localStorage.removeItem("sharekart_signed_in");
         localStorage.removeItem("token");
@@ -1295,6 +1366,7 @@ async function api(path, options = {}) {
             headers: {
                 "Content-Type": "application/json",
                 "X-ShareKart-Client": "web",
+                ...authHeaders(),
                 ...(options.headers || {})
             }
         });
@@ -1337,7 +1409,8 @@ if (protectedPages.includes(currentPage) && !isSignedIn()) {
 // Another tab signed out (or in as someone else): do not keep
 // showing/acting on the old identity here.
 window.addEventListener("storage", function (event) {
-    if (event.key === "sharekart_signed_in"
+    if ((event.key === "sharekart_signed_in"
+            || event.key === "sharekart_token")
             && protectedPages.includes(currentPage) && !isSignedIn()) {
         window.location.href = "login.html";
     }
@@ -1357,10 +1430,11 @@ async function loadCurrentUser() {
 
     try {
         const response = await fetchWithTimeout(API_URL + "/me", {
-            credentials: "include"
+            credentials: "include",
+            headers: authHeaders()
         });
 
-        // Token expired or invalid: explain, then go to login
+        // Session expired or invalid: explain, then go to login
         if (response.status === 401) {
             sessionExpired();
             return null;
@@ -1396,19 +1470,24 @@ if (protectedPages.includes(currentPage)) {
             event.preventDefault();
             if (link.dataset.signingOut) { return; }
             link.dataset.signingOut = "1";
+            const hadFallbackToken = Boolean(fallbackToken());
             try {
                 const response = await fetchWithTimeout(API_URL + "/auth/logout", {
                     method: "POST",
                     credentials: "include",
-                    headers: { "X-ShareKart-Client": "web" }
+                    headers: { "X-ShareKart-Client": "web", ...authHeaders() }
                 });
                 if (!response.ok) { throw new Error("logout failed"); }
             } catch (error) {
-                // Cookie still valid: going to login would bounce
-                // straight back via its /me probe. Stay and say so.
-                delete link.dataset.signingOut;
-                toast("Could not sign out. Check your connection and try again.", "error");
-                return;
+                if (!hadFallbackToken) {
+                    // Cookie still valid: going to login would bounce
+                    // straight back via its /me probe. Stay and say so.
+                    delete link.dataset.signingOut;
+                    toast("Could not sign out. Check your connection and try again.", "error");
+                    return;
+                }
+                // Fallback mode: dropping the local token below signs
+                // out regardless; the cookie clear was best-effort.
             }
             clearSignedIn();
             window.location.href = "login.html?signedout=1";
@@ -1457,14 +1536,12 @@ if (loginForm) {
     loginForm.addEventListener("focusin", function () { loginTouched = true; });
     loginForm.addEventListener("submit", function () { loginTouched = true; });
     if (!/[?&]signedout=1/.test(window.location.search)) {
-        fetchWithTimeout(API_URL + "/me", { credentials: "include" })
-            .then(function (response) {
-                if (response.ok && !loginTouched && !authAttemptStarted) {
-                    markSignedIn();
-                    window.location.href = postLoginTarget();
-                }
-            })
-            .catch(function () { /* stay on the form */ });
+        probeSession().then(function (signedIn) {
+            if (signedIn && !loginTouched && !authAttemptStarted) {
+                markSignedIn();
+                window.location.href = postLoginTarget();
+            }
+        });
     }
 
     // If we arrived here because a session expired, say so.
@@ -1513,9 +1590,8 @@ if (loginForm) {
             const data = await response.json().catch(function () { return null; });
 
             if (response.ok) {
-                // Session cookie set by the server; verify the
-                // browser kept it, then keep only the local flag.
-                if (!(await verifySessionCookie(message))) { restore(); return; }
+                // Cookie if the browser kept it, Bearer fallback if not.
+                if (!(await establishSession(data && data.access_token, message))) { restore(); return; }
                 markSignedIn();
                 window.location.href = postLoginTarget();
                 return; // keep the busy state while the page changes
@@ -1554,14 +1630,12 @@ if (registerForm) {
     registerForm.addEventListener("input", function () { registerTouched = true; });
     registerForm.addEventListener("focusin", function () { registerTouched = true; });
     if (!/[?&]signedout=1/.test(window.location.search)) {
-        fetchWithTimeout(API_URL + "/me", { credentials: "include" })
-            .then(function (response) {
-                if (response.ok && !registerTouched && !authAttemptStarted) {
-                    markSignedIn();
-                    window.location.href = "index.html";
-                }
-            })
-            .catch(function () { /* stay on the form */ });
+        probeSession().then(function (signedIn) {
+            if (signedIn && !registerTouched && !authAttemptStarted) {
+                markSignedIn();
+                window.location.href = "index.html";
+            }
+        });
     }
 
     registerForm.addEventListener("submit", async function (event) {
@@ -1606,16 +1680,16 @@ if (registerForm) {
                 body: JSON.stringify({ name: name, email: email, password: password })
             });
 
+            const data = await response.json().catch(function () { return null; });
             if (response.ok) {
-                // Registering signs you straight in (session cookie);
-                // verify the browser kept it first.
-                if (!(await verifySessionCookie(message))) { restore(); return; }
+                // Registering signs you straight in; cookie if the
+                // browser kept it, Bearer fallback if not.
+                if (!(await establishSession(data && data.access_token, message))) { restore(); return; }
                 markSignedIn();
                 showMessage(message, "Account created. Welcome to ShareKart!", "success");
                 setTimeout(function () { window.location.href = "index.html"; }, 800);
                 return; // keep the busy state while the page changes
             }
-            const data = await response.json().catch(function () { return null; });
             const text = response.status === 429
                 ? "Too many attempts. Please wait a minute and try again."
                 : (data && typeof data.detail === "string"

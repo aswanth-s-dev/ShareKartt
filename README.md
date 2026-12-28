@@ -103,7 +103,23 @@ for API clients and tests (login responses still return the token in
 the body) and are exempt from the header check, since an attacker
 site cannot attach an `Authorization` header either.
 
-Sign-out is `POST /auth/logout`, which clears the cookie. The JWT is
+**Safari fallback:** `sharekart.onrender.com` and
+`sharekart-api.onrender.com` are different *sites* (`onrender.com`
+is a public suffix), so the session cookie is third-party and
+Safari/iOS (ITP) blocks it. After login/register/Google the
+frontend probes `GET /me` with the cookie only; if that fails it
+stores the token from the response body in `localStorage`
+(`sharekart_token`) and sends it as `Authorization: Bearer` on
+every API call. Cookie mode stores no token. Trade-off: a token in
+`localStorage` is readable by page JavaScript, so an XSS bug could
+steal it — mitigated by systematic output escaping and the
+60-minute expiry, and accepted only where the cookie cannot work.
+The proper fix is a custom domain (e.g. `app.example.com` +
+`api.example.com`, same-site), after which the cookie becomes
+first-party and the fallback never triggers.
+
+Sign-out is `POST /auth/logout`, which clears the cookie; the
+frontend also drops any fallback token locally. The JWT is
 stateless, so it cannot be revoked server-side; it expires within
 the hour regardless. Local development over plain http falls back to
 `SameSite=Lax` without `Secure` (browsers reject `SameSite=None`
@@ -303,7 +319,8 @@ of the interesting decisions:
   with exact rollback + error toast on failure; **page transitions
   (#13)** via CSS View Transitions with a reduced-motion opt-out.
 - **Secure cookies (#19):** httpOnly session cookie + CSRF header
-  guard (see "Sessions" above).
+  guard, with a Bearer-token fallback only where the browser
+  blocks the cross-site cookie (Safari; see "Sessions" above).
 - **Request IDs (#28/#32 lite):** every response carries
   `X-Request-ID` (incoming honoured, else generated) and every JSON
   log line includes it with `duration_ms` — correlation and p95

@@ -34,6 +34,14 @@ class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class RegisteredUserOut(UserOut):
+    # Registering signs you straight in. The token mirrors login's:
+    # browsers that block the cross-site session cookie (Safari)
+    # fall back to sending it as a Bearer header.
+    access_token: str
+    token_type: str = "bearer"
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
