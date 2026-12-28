@@ -18,18 +18,18 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5500",
      "http://localhost:5500", 
-     "https://borrowhub-1-pqsc.onrender.com"],
+     "https://sharekart.onrender.com"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 @app.get("/")
 def home():
-    return {"message": "BorrowHub is running"}
+    return {"message": "ShareKart is running"}
 
 @app.get("/about")
 def about():
-    return {"name": "BorrowHub", "description": "Community item sharing"}
+    return {"name": "Sharekart", "description": "Community item sharing"}
 @app.get("/db-check")
 def db_check():
     with engine.connect() as conn:
