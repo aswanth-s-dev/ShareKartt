@@ -123,6 +123,35 @@ function setBusy(button, label) {
     };
 }
 
+// Optimistic UI: apply the expected result immediately, then ask
+// the server. If the server says no (or is unreachable), roll the
+// UI back to exactly how it was and rethrow so the caller can show
+// the error. No optimistic state ever survives a failed request.
+// `apply`/`rollback` are plain callbacks, so this is unit-checkable
+// without a browser.
+async function optimisticUpdate(apply, send, rollback) {
+    apply();
+    try {
+        return await send();
+    } catch (error) {
+        rollback();
+        throw error;
+    }
+}
+
+// The status a borrow request will have if `action` succeeds.
+// Mirrors the backend TRANSITIONS table (giveaway handover ends
+// at "completed", not "active").
+function predictedStatus(action, terms) {
+    return {
+        approve: "approved",
+        decline: "declined",
+        cancel: "cancelled",
+        handover: terms === "giveaway" ? "completed" : "active",
+        "return": "returned"
+    }[action];
+}
+
 // Confirm before actions that cannot be undone from the UI, saying
 // plainly what will happen. Returns true when the user agrees.
 function confirmAction(action, terms) {
@@ -184,7 +213,7 @@ function attachCounter(textarea) {
 // Session expired: remember why, so the login page can explain
 // instead of silently dumping the user there.
 function sessionExpired() {
-    localStorage.removeItem("token");
+    clearSignedIn();
     try {
         sessionStorage.setItem("flashMessage",
             "Your session expired. Please sign in again to continue.");
@@ -269,8 +298,20 @@ function avatarCropRect(width, height, size) {
     };
 }
 
-// Turn a chosen file into a small square JPEG data URL (256x256,
-// quality 0.85 -- typically 15-40 KB). Resizing here, in the browser,
+// Encode a canvas as WebP when the browser really supports it
+// (Chrome/Edge/Firefox do; older Safari silently returns PNG when
+// asked for WebP, which is why we check the prefix), else JPEG.
+// WebP is typically 25-35% smaller at the same quality. The server
+// accepts both and re-validates the actual bytes either way.
+function canvasToDataUrl(canvas, quality) {
+    const webp = canvas.toDataURL("image/webp", quality);
+    return webp.startsWith("data:image/webp")
+        ? webp
+        : canvas.toDataURL("image/jpeg", quality);
+}
+
+// Turn a chosen file into a small square WebP/JPEG data URL
+// (256x256, quality 0.85 -- typically 10-40 KB). Resizing here, in the browser,
 // is what makes storing the photo in the database reasonable: the
 // original phone photo might be 5 MB, the avatar never is.
 // Rejects with a readable message for non-images / huge originals.
@@ -296,7 +337,7 @@ function fileToAvatarDataUrl(file) {
                 const ctx = canvas.getContext("2d");
                 ctx.drawImage(img, crop.sx, crop.sy, crop.side, crop.side,
                               0, 0, crop.size, crop.size);
-                resolve(canvas.toDataURL("image/jpeg", 0.85));
+                resolve(canvasToDataUrl(canvas, 0.85));
             } catch (error) {
                 reject(new Error("That image could not be read. Please try another."));
             }
@@ -312,7 +353,7 @@ function fileToAvatarDataUrl(file) {
 /* =========================
    1e. ITEM PHOTOS
    One optional photo per item, resized in the browser to two
-   JPEG data URLs: a thumbnail for cards and a full image the
+   WebP/JPEG data URLs: a thumbnail for cards and a full image the
    detail sheet fetches only when opened. Same storage reasoning
    as profile pictures (ephemeral free-tier disk, small data URLs
    in Postgres); the server re-validates type, size and bytes.
@@ -343,7 +384,7 @@ function itemCropRect(width, height) {
     };
 }
 
-// Turn a chosen file into {image, image_thumb} JPEG data URLs:
+// Turn a chosen file into {image, image_thumb} WebP/JPEG data URLs:
 // full ~900x675 for the detail sheet, thumb ~400x300 for cards.
 // Smaller originals are never upscaled beyond their crop size.
 function fileToItemImages(file) {
@@ -370,7 +411,7 @@ function fileToItemImages(file) {
                     const ctx = canvas.getContext("2d");
                     ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh,
                                   0, 0, canvas.width, canvas.height);
-                    return canvas.toDataURL("image/jpeg", quality);
+                    return canvasToDataUrl(canvas, quality);
                 }
                 resolve({
                     image: render(900, 0.82),
@@ -525,13 +566,16 @@ async function handleGoogleCredential(credential, messageEl) {
     try {
         const response = await fetchWithTimeout(API_URL + "/auth/google", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            headers: { "Content-Type": "application/json",
+                       "X-ShareKart-Client": "web" },
             body: JSON.stringify({ credential: credential })
         });
         const data = await response.json().catch(function () { return null; });
         if (response.ok && data && data.access_token) {
-            // Same token, same storage as password login.
-            localStorage.setItem("token", data.access_token);
+            // The server set the httpOnly session cookie; we only
+            // remember locally that we are signed in.
+            markSignedIn();
             window.location.href = "index.html";
             return;
         }
@@ -1065,8 +1109,21 @@ function formatDate(iso) {
    AUTH: who is logged in?
 ========================= */
 
-function getToken() {
-    return localStorage.getItem("token");
+// The session itself is an httpOnly cookie the page cannot read
+// (see the backend's session-cookie notes). All we keep locally is
+// a non-sensitive flag so protected pages know whether to bother
+// loading or go straight to login; the server still checks the
+// cookie on every request, so faking the flag gains nothing.
+function isSignedIn() {
+    return localStorage.getItem("sharekart_signed_in") === "1";
+}
+function markSignedIn() {
+    localStorage.setItem("sharekart_signed_in", "1");
+    localStorage.removeItem("token");   // pre-cookie sessions
+}
+function clearSignedIn() {
+    localStorage.removeItem("sharekart_signed_in");
+    localStorage.removeItem("token");
 }
 
 // Fetch with a timeout, so a hung request cannot spin forever.
@@ -1093,7 +1150,8 @@ async function fetchWithTimeout(url, options = {}) {
     }
 }
 
-// Talk to the backend. Adds your token, and turns errors into readable messages.
+// Talk to the backend. Sends the session cookie, and turns errors
+// into readable messages.
 async function api(path, options = {}) {
 
     let response;
@@ -1101,9 +1159,13 @@ async function api(path, options = {}) {
     try {
         response = await fetchWithTimeout(API_URL + path, {
             ...options,
+            // Send the httpOnly session cookie cross-site, and the
+            // custom header the server requires on cookie-authenticated
+            // mutations (CSRF guard: cross-site forms cannot set it).
+            credentials: "include",
             headers: {
                 "Content-Type": "application/json",
-                Authorization: "Bearer " + getToken(),
+                "X-ShareKart-Client": "web",
                 ...(options.headers || {})
             }
         });
@@ -1139,18 +1201,17 @@ async function api(path, options = {}) {
 const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html"];
 const currentPage = window.location.pathname.split("/").pop() || "index.html";
 
-if (protectedPages.includes(currentPage) && !getToken()) {
+if (protectedPages.includes(currentPage) && !isSignedIn()) {
     window.location.href = "login.html";
 }
 
 // Ask the backend who the token belongs to
 async function loadCurrentUser() {
-    const token = getToken();
-    if (!token) { return null; }
+    if (!isSignedIn()) { return null; }
 
     try {
         const response = await fetchWithTimeout(API_URL + "/me", {
-            headers: { Authorization: "Bearer " + token }
+            credentials: "include"
         });
 
         // Token expired or invalid: explain, then go to login
@@ -1178,10 +1239,21 @@ if (protectedPages.includes(currentPage)) {
         }
     });
 
-    // Sign out: delete the token
+    // Sign out: ask the server to clear the session cookie, then
+    // forget the local flag. Still signs out locally if the request
+    // fails (offline) -- the cookie expires within the hour anyway.
     document.querySelectorAll('a[href="login.html"]').forEach(function (link) {
-        link.addEventListener("click", function () {
-            localStorage.removeItem("token");
+        link.addEventListener("click", async function (event) {
+            event.preventDefault();
+            try {
+                await fetchWithTimeout(API_URL + "/auth/logout", {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "X-ShareKart-Client": "web" }
+                });
+            } catch (error) { /* still sign out locally */ }
+            clearSignedIn();
+            window.location.href = "login.html";
         });
     });
 
@@ -1217,6 +1289,17 @@ if (loginForm) {
     const message = document.getElementById("formMessage");
 
     setupGoogleSignIn(message);
+
+    // A still-valid session cookie means no form needed. (Also
+    // covers the flag being cleared while the cookie lives on.)
+    fetchWithTimeout(API_URL + "/me", { credentials: "include" })
+        .then(function (response) {
+            if (response.ok) {
+                markSignedIn();
+                window.location.href = "index.html";
+            }
+        })
+        .catch(function () { /* stay on the form */ });
 
     // If we arrived here because a session expired, say so.
     try {
@@ -1254,15 +1337,17 @@ if (loginForm) {
         try {
             const response = await fetchWithTimeout(API_URL + "/auth/login", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                credentials: "include",
+                headers: { "Content-Type": "application/json",
+                           "X-ShareKart-Client": "web" },
                 body: JSON.stringify({ email: email, password: password })
             });
 
             const data = await response.json().catch(function () { return null; });
 
             if (response.ok) {
-                // Keep the token so other pages can prove who you are
-                localStorage.setItem("token", data.access_token);
+                // Session cookie set by the server; keep only the flag.
+                markSignedIn();
                 window.location.href = "index.html";
                 return; // keep the busy state while the page changes
             }
@@ -1329,13 +1414,17 @@ if (registerForm) {
         try {
             const response = await fetchWithTimeout(API_URL + "/auth/register", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                credentials: "include",
+                headers: { "Content-Type": "application/json",
+                           "X-ShareKart-Client": "web" },
                 body: JSON.stringify({ name: name, email: email, password: password })
             });
 
             if (response.ok) {
-                showMessage(message, "Account created. Redirecting to sign in...", "success");
-                setTimeout(function () { window.location.href = "login.html"; }, 1000);
+                // Registering signs you straight in (session cookie).
+                markSignedIn();
+                showMessage(message, "Account created. Welcome to ShareKart!", "success");
+                setTimeout(function () { window.location.href = "index.html"; }, 800);
                 return; // keep the busy state while the page changes
             }
             const data = await response.json().catch(function () { return null; });
@@ -2652,9 +2741,13 @@ if (chatApp) {
             if (!data || key !== activeKey) { return; }   // you switched chats meanwhile
 
             const lastId = function (rows) { return rows.length ? rows[rows.length - 1].id : 0; };
-            const changed = forceBottom || data.length !== messages.length || lastId(data) !== lastId(messages);
+            // Keep not-yet-confirmed optimistic messages: a poll
+            // landing mid-send must not make your message vanish.
+            const pending = messages.filter(function (m) { return m.pending; });
+            const merged = data.concat(pending);
+            const changed = forceBottom || merged.length !== messages.length || lastId(data) !== lastId(messages.filter(function (m) { return !m.pending; }));
 
-            messages = data;
+            messages = merged;
             if (changed) { renderMessages(forceBottom); }
             lastChatError = "";
         } catch (error) {
@@ -2753,7 +2846,8 @@ if (chatApp) {
 
     function bubble(m) {
         return (
-            '<div class="msg ' + (m.mine ? 'me' : 'them') + '">' +
+            '<div class="msg ' + (m.mine ? 'me' : 'them') +
+                (m.pending ? ' pending' : '') + '">' +
                 (m.label ? '<strong>' + escapeHtml(m.label) + '</strong><br>' : '') +
                 escapeHtml(m.body) +
                 '<small>' + escapeHtml(formatTime(m.created_at)) + '</small>' +
@@ -2835,20 +2929,39 @@ if (chatApp) {
 
         const action = button.dataset.act;
         if (!confirmAction(action, c.terms)) { return; }
-        const restore = setBusy(button, "Working\u2026");
+        if (c.pendingAction) { return; }   // one optimistic action at a time
 
+        const previousStatus = c.status;
         try {
-            await api("/requests/" + c.id, {
-                method: "PATCH",
-                body: JSON.stringify({ action: action })
-            });
+            await optimisticUpdate(
+                function () {
+                    // Show the new status (and its next-step/buttons)
+                    // immediately; the server confirms behind it.
+                    c.pendingAction = true;
+                    c.status = predictedStatus(action, c.terms);
+                    renderConversations();
+                    renderContext(c);
+                },
+                function () {
+                    return api("/requests/" + c.id, {
+                        method: "PATCH",
+                        body: JSON.stringify({ action: action })
+                    });
+                },
+                function () {
+                    c.status = previousStatus;
+                    renderConversations();
+                    renderContext(c);
+                }
+            );
+            c.pendingAction = false;
             await loadConversations();
             renderConversations();
             renderContext(findConversation(activeKey));
             notify(doneText[action], "success");
         } catch (error) {
+            c.pendingAction = false;
             notify(error.message, "error");
-            restore();
         }
     });
 
@@ -2863,16 +2976,39 @@ if (chatApp) {
 
         const key = activeKey;
         const restore = setBusy(chatForm.querySelector("button[type=submit]"), "Sending\u2026");
+        // Optimistic bubble: your message appears at once (dimmed
+        // while pending), is replaced by the server's copy on
+        // success, and is removed + text restored on failure.
+        const temp = {
+            id: -Date.now(), body: text, mine: true, pending: true,
+            sender_name: "You", created_at: new Date().toISOString()
+        };
 
         try {
-            const sent = await api(messagesPath(c), {
-                method: "POST",
-                body: JSON.stringify({ body: text })
-            });
-
+            const sent = await optimisticUpdate(
+                function () {
+                    if (key === activeKey) {
+                        messages.push(temp);
+                        chatInput.value = "";
+                        renderMessages(true);
+                    }
+                },
+                function () {
+                    return api(messagesPath(c), {
+                        method: "POST",
+                        body: JSON.stringify({ body: text })
+                    });
+                },
+                function () {
+                    messages = messages.filter(function (m) { return m !== temp; });
+                    if (key === activeKey) {
+                        chatInput.value = text;   // nothing typed is lost
+                        renderMessages(true);
+                    }
+                }
+            );
             if (sent && key === activeKey) {
-                messages.push(sent);
-                chatInput.value = "";
+                messages = messages.map(function (m) { return m === temp ? sent : m; });
                 renderMessages(true);
                 notify("");
             }
@@ -3405,6 +3541,8 @@ if (trackingApp) {
         });
     }
 
+    const pendingIds = new Set();   // requests with an optimistic action in flight
+
     // The buttons this person may press right now (same rules as the
     // backend TRANSITIONS table; the server still checks every action)
     function actions(r) {
@@ -3432,6 +3570,11 @@ if (trackingApp) {
         }
 
         html += '<a class="mini-btn" href="messages.html#r' + r.id + '">Chat</a>';
+        if (pendingIds.has(r.id)) {
+            // An optimistic action is still being confirmed; its
+            // buttons stay disabled so it cannot be double-fired.
+            html = html.replace(/<button /g, '<button disabled aria-busy="true" ');
+        }
         return '<div class="track-actions">' + html + '</div>';
     }
 
@@ -3559,6 +3702,7 @@ if (trackingApp) {
         const action = button.dataset.act;
         const id = Number(button.dataset.id);
         const request = requests.find(function (r) { return r.id === id; });
+        if (!request || pendingIds.has(id)) { return; }
         if (!confirmAction(action, request && request.terms)) { return; }
         const body = { action: action };
 
@@ -3577,17 +3721,43 @@ if (trackingApp) {
             }
         }
 
-        const restore = setBusy(button, "Working\u2026");
+        // Optimistic: the card moves to its new state/tab at once;
+        // the server's response replaces the guess, and any failure
+        // restores the exact previous card.
+        const snapshot = { ...request };
         try {
-            await api("/requests/" + id, {
-                method: "PATCH",
-                body: JSON.stringify(body)
-            });
-            await load();
+            const updated = await optimisticUpdate(
+                function () {
+                    pendingIds.add(id);
+                    request.status = predictedStatus(action, request.terms);
+                    if (action === "approve" && body.duration_days) {
+                        request.duration_days = body.duration_days;
+                    }
+                    render();
+                },
+                function () {
+                    return api("/requests/" + id, {
+                        method: "PATCH",
+                        body: JSON.stringify(body)
+                    });
+                },
+                function () {
+                    Object.assign(request, snapshot);
+                    render();
+                }
+            );
+            pendingIds.delete(id);
+            if (updated) {
+                const index = requests.findIndex(function (r) { return r.id === id; });
+                if (index !== -1) { requests[index] = updated; }
+                render();
+            } else {
+                await load();
+            }
             notify(doneText[action], "success");
         } catch (error) {
+            pendingIds.delete(id);
             notify(error.message, "error");
-            restore();
         }
     });
 

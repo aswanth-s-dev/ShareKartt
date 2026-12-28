@@ -17,7 +17,7 @@ API <https://sharekart-api.onrender.com> (interactive docs at `/docs`)
 
 ```text
 Browser (static HTML/CSS/JS, frontend/)
-   |  fetch() with Authorization: Bearer <JWT>
+   |  fetch() with httpOnly session cookie (+ CSRF header)
    v
 FastAPI API (backend/main.py)  -- SQLAlchemy -->  PostgreSQL (Neon)
 ```
@@ -26,9 +26,9 @@ FastAPI API (backend/main.py)  -- SQLAlchemy -->  PostgreSQL (Neon)
   `communities.html`, `messages.html` (chat per request/offer),
   `tracking.html` (borrowing / lending / history), `profile.html`,
   `login.html`, `register.html`. All logic is in `frontend/js/script.js`,
-  organised in numbered sections, one per page. The login token (JWT) is
-  kept in `localStorage` and sent as a Bearer header by the `api()`
-  helper.
+  organised in numbered sections, one per page. The session is an
+  httpOnly cookie set by the API (see "Sessions" below); the page keeps
+  only a non-sensitive "signed in" flag, never the token itself.
 - **Backend** (`backend/`):
   - `main.py` — every API route, plus the request state machine
     (`TRANSITIONS`) and the startup column migration for tracking.
@@ -82,10 +82,34 @@ See `backend/.env.example`. **Never commit real values.**
 The API fails fast at startup with a clear message if `DATABASE_URL` or
 `SECRET_KEY` is missing. `GOOGLE_CLIENT_ID` is the only optional one.
 
+## Sessions (secure cookies)
+
+Login, register and Google sign-in set the session JWT as an
+**httpOnly cookie** (`sharekart_session`, 60 minutes, `Path=/`), so
+page JavaScript cannot read it and an XSS bug cannot steal it.
+Frontend and API are different origins, so in production the cookie
+is `SameSite=None; Secure` and CORS allows credentials from the
+explicit frontend origins only (never `*`).
+
+CSRF: browsers attach cookies to cross-site requests automatically,
+so cookie-authenticated mutations must carry the custom header
+`X-ShareKart-Client: web`, which a cross-site form cannot set; the
+frontend's `api()` helper always sends it. Bearer tokens still work
+for API clients and tests (login responses still return the token in
+the body) and are exempt from the header check, since an attacker
+site cannot attach an `Authorization` header either.
+
+Sign-out is `POST /auth/logout`, which clears the cookie. The JWT is
+stateless, so it cannot be revoked server-side; it expires within
+the hour regardless. Local development over plain http falls back to
+`SameSite=Lax` without `Secure` (browsers reject `SameSite=None`
+without it) — serve the frontend from `http://127.0.0.1:5500` so it
+is same-site with the API on `127.0.0.1:8000`.
+
 ## Profile pictures
 
 Users can upload a profile picture from Edit profile. The browser
-centre-crops and shrinks it to 256×256 JPEG (typically 15–40 KB) before
+centre-crops and shrinks it to 256×256 WebP/JPEG (typically 10–40 KB) before
 uploading, and the API re-validates the type, size (max 150 KB decoded)
 and actual image bytes before storing it as a data URL in
 `user_profiles.avatar`. Why not files on disk? The free Render
@@ -99,7 +123,8 @@ data URLs only, never arbitrary URLs.
 ## Item photos
 
 An offer (or community request) can carry one optional photo. The
-browser centre-crops it to 4:3 and produces two JPEGs before upload:
+browser centre-crops it to 4:3 and produces two WebP/JPEG images
+(WebP where the browser supports encoding it, JPEG otherwise) before upload:
 a thumbnail (~400×300, shown on cards and Tracking) and a full image
 (~900×675, shown in the item detail sheet). Both are stored as data
 URLs in `posts.image_thumb` / `posts.image`, for the same reason as
@@ -224,9 +249,11 @@ Each stage stamps a timestamp used by the tracking page timeline:
 
 ## Main API endpoints
 
-Auth: `POST /auth/register`, `POST /auth/login`, `GET /auth/config`,
-`POST /auth/google` (503 until configured), `GET /me`
-(all other endpoints need the Bearer token).
+Auth: `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`,
+`GET /auth/config`, `POST /auth/google` (503 until configured),
+`GET /me` (all other endpoints need the session cookie or a Bearer
+token; cookie-authenticated mutations also need the
+`X-ShareKart-Client: web` header).
 
 | Area        | Endpoints |
 | ----------- | --------- |
@@ -240,46 +267,71 @@ Auth: `POST /auth/register`, `POST /auth/login`, `GET /auth/config`,
 
 Full interactive documentation is at `/docs` on the running API.
 
-## Deliberately not included / future work
+## Production checklist: what is done, what is platform, what is future
 
-ShareKart runs on one free Render instance with a Neon database, so
-some common "production checklist" items were considered and
-intentionally skipped. Knowing *why* matters more than ticking boxes:
+ShareKart runs on one free Render instance with a Neon database.
+The 32-item "production ready" checklist was worked through item by
+item; the full audit lives with the project documentation. Summary
+of the interesting decisions:
 
-- **Redis caching, horizontal scaling, load balancing, job queues,
-  circuit breakers, OpenTelemetry tracing** — these solve problems of
-  traffic and many instances. There is one free instance and a college
-  project's traffic; each would add cost and moving parts for no
-  measurable gain. The API is already stateless (JWT auth, no server
-  sessions), so scaling out later is possible if it is ever needed.
-- **Rate limiting is in-memory** (per IP, auth endpoints only). Correct
-  for one instance; a shared store such as Redis is the answer if the
-  API ever runs on several instances.
-- **httpOnly secure cookies instead of a localStorage JWT** — the
-  frontend and API are on different origins, so cookies would need
-  `SameSite=None; Secure` plus CSRF protection. The current trade-off:
-  a 60-minute token in `localStorage`, with all user text HTML-escaped
-  in the frontend to prevent XSS token theft. Moving to cookies is
-  future work if the two are ever served from one domain.
-- **Image lazy-loading / WebP** — done in substance: profile pictures
-  and item photos are resized/compressed in the browser before upload
-  and rendered with `loading="lazy"`; item full images load only when
-  the detail sheet opens. WebP encoding and object storage are the
-  next step if photo volume ever makes data URLs in Postgres heavy.
-  Image moderation is also future work.
-- **Automated backups and rollbacks** — these are platform features
-  (Neon point-in-time restore on paid plans; Render deploy history).
-  Manual rollback today: in Render, open the service's Events/Deploys
-  and redeploy the previous commit, or revert the commit in GitHub and
-  let auto-deploy pick it up.
-- **Optimistic UI and page transitions** — nice polish, but they add
-  state-reconciliation complexity and risk for little user value now.
-- **Formal RBAC framework** — authorization is already role- and
-  ownership-based checks (community admin/member, post owner, request
-  participant) enforced on the server. A framework would be ceremony
-  at this size.
-- **Idempotency keys** — duplicate borrow requests and help offers are
-  already rejected by server-side uniqueness checks, which covers the
-  double-submit case for this app's write endpoints.
-- **Brotli compression** — GZip (built into Starlette) is enabled
-  instead; Brotli's extra saving is small at this response size.
+**Done in code**
+
+- **Caching (#1, honest equivalent):** no Redis service exists on
+  this setup, so the feed's first page and the community list are
+  served from a small in-process TTL cache (45 s) behind a
+  get/set/invalidate interface — that interface is the seam where
+  Redis/Upstash drops in if the API ever runs on several instances.
+  Keys include the viewer (payloads carry viewer-specific fields)
+  and every relevant write invalidates immediately, so a new post
+  appears at once. It is an in-memory cache, not Redis, and resets
+  on restart like the rate limiter.
+- **WebP photos (#4)** where the browser can encode it, JPEG
+  fallback; **lazy-loaded** images throughout (#3).
+- **Brotli compression (#7)** when the browser offers it, gzip
+  fallback, small responses uncompressed.
+- **Optimistic UI (#9)** on tracking/message actions and chat send,
+  with exact rollback + error toast on failure; **page transitions
+  (#13)** via CSS View Transitions with a reduced-motion opt-out.
+- **Secure cookies (#19):** httpOnly session cookie + CSRF header
+  guard (see "Sessions" above).
+- **Request IDs (#28/#32 lite):** every response carries
+  `X-Request-ID` (incoming honoured, else generated) and every JSON
+  log line includes it with `duration_ms` — correlation and p95
+  reading from logs, honestly not OpenTelemetry.
+- **Timeouts (#24/#29):** 60 s frontend fetch timeout; server-side
+  DB connect timeout (10 s), pool timeout (10 s) and a 15 s
+  per-transaction `statement_timeout` via `SET LOCAL` (the safe form
+  behind Neon's PgBouncer transaction pooling, where plain `SET`
+  leaks between clients and `options=-c` can be refused).
+
+**Platform features, not app code (concrete paths)**
+
+- **Backups (#26):** Neon point-in-time restore / branching in the
+  Neon console (restore window depends on plan). Nothing to build;
+  the app's job is not corrupting data in the first place.
+- **Rollbacks (#31):** Render keeps deploy history — redeploy the
+  previous deploy from the service's Events page, or revert the
+  commit in GitHub and let auto-deploy run. Automated rollback
+  (health-gated promotion) needs paid pipeline machinery.
+- **Horizontal scaling + load balancing (#20/#23):** Render paid
+  plans run multiple instances behind its load balancer
+  automatically. The app is ready for it: stateless sessions
+  (signed cookie JWT, no server session store), `/healthz`, and
+  structured logs. The two per-instance exceptions — rate limiter
+  and TTL cache — become Redis-backed at that point (see above).
+- **Job queue (#21):** there is no heavy background work (no email
+  sending, image processing or reports; resizing happens in the
+  browser). When such work exists, a queue (e.g. a Render background
+  worker + Redis) is the path; building one now would be ceremony.
+- **Circuit breakers (#24):** the only request-time dependency is
+  Neon; `pool_pre_ping`, connect/statement timeouts and `/db-check`
+  cover failing fast. A breaker library earns its place when there
+  are third-party APIs to protect against.
+- **OpenTelemetry (#28):** needs a collector and trace storage the
+  free tier cannot host; request IDs + structured logs cover the
+  debugging need at this traffic.
+
+**Still future work:** image moderation, email verification /
+password reset, formal RBAC framework (role/ownership checks already
+enforced server-side), idempotency keys (duplicate requests/offers
+already rejected by uniqueness checks), object storage for photos.

@@ -33,6 +33,7 @@ def client():
     # The auth rate limiter counts per IP in memory, and every test
     # shares one IP, so forget previous attempts between tests.
     main.reset_auth_rate_limits()
+    main.cache.clear()   # cached lists must not leak between tests
     with TestClient(main.app) as test_client:
         yield test_client
 

@@ -69,9 +69,11 @@ def test_post_without_photo_unchanged(client):
     response = client.get(f"/posts/{post['id']}/image", headers=owner)
     assert response.status_code == 200
     assert response.json() == {"image": None}
-    # Missing post and missing auth
+    # Missing post and missing auth (clear the session cookie the
+    # login set, or the request is authenticated by cookie)
     assert client.get("/posts/9999/image",
                       headers=owner).status_code == 404
+    client.cookies.clear()
     assert client.get(f"/posts/{post['id']}/image").status_code in (401, 403)
 
 

@@ -1,19 +1,24 @@
-from fastapi import FastAPI, Depends, HTTPException, Query, Response
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import text, func, or_
 from sqlalchemy.orm import Session, joinedload, defer
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.middleware.gzip import GZipMiddleware
+import brotli
+import gzip
 import jwt
 import base64
 import binascii
+import copy
 import json
 import logging
 import os
+import re
 import secrets
+import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -88,6 +93,10 @@ app.add_middleware(
     allow_origins=["http://127.0.0.1:5500",
      "http://localhost:5500",
      "https://sharekart.onrender.com"],
+    # The session cookie is cross-site (frontend and API are different
+    # origins), so credentialed CORS is required -- and only safe
+    # because the origin list above is explicit, never "*".
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -99,15 +108,79 @@ app.add_middleware(
 # Middleware wraps every request/response. FastAPI runs the
 # LAST middleware added first (outermost), so the order below
 # means: logging sees everything (including 429s), then the
-# rate limiter, then security headers, then gzip, then CORS.
+# rate limiter, then security headers, then compression,
+# then CORS.
 # ---------------------------------------------------------
 
-# Compress larger JSON responses. GZip is built into
-# Starlette, so no new dependency; Brotli would compress a
-# little better but needs an extra package for a tiny gain
-# at this scale. Responses under 500 bytes are sent as-is
-# (compressing them saves nothing).
-app.add_middleware(GZipMiddleware, minimum_size=500)
+# Compress larger responses: Brotli when the browser offers it
+# (Accept-Encoding: br -- every modern browser does, and it beats
+# gzip by ~15-25% on JSON), gzip otherwise. Responses under 500
+# bytes are sent as-is (compressing them saves nothing), and so
+# are already-encoded or non-text bodies. This is a tiny pure-ASGI
+# middleware: buffer the body, compress once, fix the headers.
+# (Starlette's GZipMiddleware does the gzip half; it has no Brotli
+# option, hence this.)
+class CompressionMiddleware:
+    def __init__(self, app, minimum_size=500):
+        self.app = app
+        self.minimum_size = minimum_size
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        accept = ""
+        for name, value in scope.get("headers", []):
+            if name == b"accept-encoding":
+                accept = value.decode("latin-1").lower()
+                break
+        if "br" in accept:
+            encoding = "br"
+        elif "gzip" in accept:
+            encoding = "gzip"
+        else:
+            await self.app(scope, receive, send)
+            return
+
+        start = None
+        chunks = []
+
+        async def capture(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if message.get("more_body"):
+                    return
+                body = b"".join(chunks)
+                headers = [(k, v) for k, v in start.get("headers", [])]
+                header_map = {k.lower(): v for k, v in headers}
+                compressible = (
+                    len(body) >= self.minimum_size
+                    and b"content-encoding" not in header_map
+                    and header_map.get(b"content-type", b"").startswith(
+                        (b"application/json", b"text/"))
+                )
+                if compressible:
+                    body = (brotli.compress(body, quality=4)
+                            if encoding == "br"
+                            else gzip.compress(body))
+                    headers = [(k, v) for k, v in headers
+                               if k.lower() != b"content-length"]
+                    headers.append((b"content-encoding",
+                                    encoding.encode("latin-1")))
+                    headers.append((b"content-length",
+                                    str(len(body)).encode("latin-1")))
+                    headers.append((b"vary", b"Accept-Encoding"))
+                    start = {**start, "headers": headers}
+                await send(start)
+                await send({"type": "http.response.body", "body": body})
+
+        await self.app(scope, receive, capture)
+
+
+app.add_middleware(CompressionMiddleware, minimum_size=500)
 
 
 async def security_headers(request, call_next):
@@ -185,9 +258,18 @@ async def auth_rate_limit(request, call_next):
 app.add_middleware(BaseHTTPMiddleware, dispatch=auth_rate_limit)
 
 # Structured request logging: one JSON line per request with the
-# method, path, status and how long it took. Reading these lines in
-# the Render logs is the free-tier version of latency monitoring:
-# sort by duration_ms and the slow endpoints (and the p95) show up.
+# method, path, status, how long it took, and a request ID. Reading
+# these lines in the Render logs is the free-tier version of latency
+# monitoring: sort by duration_ms and the slow endpoints (and the
+# p95) show up.
+#
+# The request ID is correlation, not full tracing: an incoming
+# X-Request-ID is honoured (so a caller can follow one request end
+# to end), otherwise we generate one; it is echoed in the response
+# header and the log line, so "this request failed" can be matched
+# to exactly one log entry. OpenTelemetry would add spans, a
+# collector and dashboards -- infrastructure this free tier cannot
+# host and this traffic does not justify yet.
 # Never log headers, tokens, passwords or request bodies.
 logger = logging.getLogger("sharekart.requests")
 if not logger.handlers:
@@ -197,11 +279,19 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
 
 async def log_requests(request, call_next):
+    incoming = request.headers.get("x-request-id", "")
+    request_id = (incoming if _REQUEST_ID_RE.match(incoming)
+                  else uuid.uuid4().hex)
+    request.state.request_id = request_id
     started = time.perf_counter()
     response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
     logger.info(json.dumps({
+        "request_id": request_id,
         "method": request.method,
         "path": request.url.path,
         "status": response.status_code,
@@ -211,6 +301,87 @@ async def log_requests(request, call_next):
 
 
 app.add_middleware(BaseHTTPMiddleware, dispatch=log_requests)
+
+# ---------------------------------------------------------
+# In-process TTL cache (the honest free-tier "Redis")
+#
+# The checklist says "add Redis caching". There is no Redis
+# service on this free setup, and one instance does not need a
+# shared cache -- it needs the repeated-read cost taken off
+# Neon. So: a small thread-safe TTL cache in this process,
+# behind a get/set/invalidate interface. That interface is the
+# seam: if the API ever runs on several instances, a Redis (or
+# Upstash) client drops in behind the same three methods and
+# the call sites do not change. Until then this is honestly an
+# in-memory cache, not Redis -- it resets on restart and is
+# per-instance, exactly like the rate limiter above.
+#
+# Correctness rules, because a stale feed is worse than a slow
+# one:
+#  * Short TTL (45s): even a missed invalidation self-heals.
+#  * Keys include the viewer where the payload contains
+#    viewer-specific fields (is_mine, i_requested, my_status),
+#    so one user can never be served another's view.
+#  * Every write that can change a cached list invalidates it
+#    immediately (post create/delete, request actions, avatar
+#    or name change, community create/join/decide), so a new
+#    post appears in the feed at once, not 45s later.
+# ---------------------------------------------------------
+
+class TTLCache:
+    """Thread-safe in-memory cache with per-entry expiry.
+
+    get(key) -> value or None; set(key, value, ttl); invalidate
+    drops every key starting with a prefix ("posts:", ...).
+    Values are deep-copied in and out so callers can never mutate
+    a cached payload that another request will be served.
+    """
+
+    def __init__(self):
+        self._store = {}          # key -> (expires_at, value)
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key):
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None or entry[0] <= now:
+                self._store.pop(key, None)
+                self.misses += 1
+                return None
+            self.hits += 1
+            return copy.deepcopy(entry[1])
+
+    def set(self, key, value, ttl=45):
+        with self._lock:
+            self._store[key] = (time.monotonic() + ttl,
+                                copy.deepcopy(value))
+
+    def invalidate(self, prefix):
+        with self._lock:
+            for key in [k for k in self._store if k.startswith(prefix)]:
+                del self._store[key]
+
+    def clear(self):
+        with self._lock:
+            self._store.clear()
+            self.hits = 0
+            self.misses = 0
+
+
+cache = TTLCache()
+CACHE_TTL_SECONDS = 45
+
+
+def invalidate_feed_cache():
+    cache.invalidate("posts:")
+
+
+def invalidate_community_cache():
+    cache.invalidate("communities:")
+
 
 @app.get("/")
 def home():
@@ -231,8 +402,62 @@ def db_check():
         result = conn.execute(text("SELECT 1"))
         return {"database": "connected", "result": result.scalar()}
 
+# ---------------------------------------------------------
+# Session cookie (checklist: secure cookies)
+#
+# The JWT used to live in localStorage, where any XSS bug could
+# read it. Now the same signed JWT is delivered as an httpOnly
+# cookie the page's JavaScript cannot read at all. Bearer tokens
+# still work for API clients and tests; the browser never stores
+# the token.
+#
+# Frontend (sharekart.onrender.com) and API
+# (sharekart-api.onrender.com) are different origins, so the
+# cookie must be SameSite=None; Secure to be sent cross-site --
+# which is exactly why CORS above lists explicit origins with
+# allow_credentials, never "*".
+#
+# CSRF: a cross-site form can make the browser SEND the cookie,
+# but it cannot set custom headers. So cookie-authenticated
+# mutating requests must carry "X-ShareKart-Client: web" (the
+# frontend's api() helper always sends it); without it they are
+# rejected in get_current_user. Bearer requests are exempt --
+# an attacker site cannot attach an Authorization header either.
+#
+# Local dev over plain http: Secure cookies are refused by the
+# browser, and SameSite=None requires Secure, so on http we fall
+# back to SameSite=Lax without Secure. Serve the frontend from
+# http://127.0.0.1:5500 (same site as the API on 127.0.0.1:8000)
+# and login works locally exactly as in production.
+# ---------------------------------------------------------
+
+SESSION_COOKIE = "sharekart_session"
+CSRF_HEADER = "x-sharekart-client"
+CSRF_HEADER_VALUE = "web"
+
+
+def _cookie_flags(request):
+    """(secure, samesite) for this request's scheme."""
+    https = (request.url.scheme == "https"
+             or request.headers.get("x-forwarded-proto") == "https")
+    return (True, "none") if https else (False, "lax")
+
+
+def set_session_cookie(response, request, user_id):
+    """Attach the session cookie; return the token for Bearer clients."""
+    token = security.create_access_token(user_id)
+    secure, samesite = _cookie_flags(request)
+    response.set_cookie(
+        SESSION_COOKIE, token,
+        max_age=security.ACCESS_TOKEN_MINUTES * 60,
+        path="/", httponly=True, secure=secure, samesite=samesite,
+    )
+    return token
+
+
 @app.post("/auth/register", response_model=schemas.UserOut, status_code=201)
-def register(user: schemas.UserCreate, db: Session = Depends(get_db)):
+def register(user: schemas.UserCreate, request: Request,
+             response: Response, db: Session = Depends(get_db)):
     email = user.email.lower()
 
     existing = db.query(models.User).filter(models.User.email == email).first()
@@ -247,14 +472,41 @@ def register(user: schemas.UserCreate, db: Session = Depends(get_db)):
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
+    # Registering signs you straight in (session cookie); the
+    # response shape is unchanged for API clients.
+    set_session_cookie(response, request, new_user.id)
     return new_user
 
 @app.post("/auth/login", response_model=schemas.Token)
-def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
+def login(data: schemas.LoginRequest, request: Request,
+          response: Response, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.email == data.email.lower()).first()
     if not user or not security.verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    return {"access_token": security.create_access_token(user.id), "token_type": "bearer"}
+    # Cookie for the browser, token in the body for Bearer clients.
+    token = set_session_cookie(response, request, user.id)
+    return {"access_token": token, "token_type": "bearer"}
+
+
+@app.post("/auth/logout")
+def logout(request: Request, response: Response):
+    """Clear the session cookie.
+
+    The JWT itself is stateless and cannot be revoked server-side;
+    clearing the cookie is what signs the browser out (the token
+    also expires on its own within the hour). A cookie-bearing
+    logout still needs the CSRF header, so another site cannot
+    sign you out behind your back.
+    """
+    if (request.cookies.get(SESSION_COOKIE)
+            and not request.headers.get("authorization")
+            and request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE):
+        raise HTTPException(status_code=403,
+                            detail="Missing client header")
+    secure, samesite = _cookie_flags(request)
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True,
+                           secure=secure, samesite=samesite)
+    return {"status": "signed out"}
 
 @app.get("/auth/config", response_model=schemas.AuthConfigOut)
 def auth_config():
@@ -285,8 +537,8 @@ def verify_google_credential(credential):
 
 
 @app.post("/auth/google", response_model=schemas.Token)
-def google_login(data: schemas.GoogleAuthRequest,
-                 db: Session = Depends(get_db)):
+def google_login(data: schemas.GoogleAuthRequest, request: Request,
+                 response: Response, db: Session = Depends(get_db)):
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(
             status_code=503,
@@ -330,16 +582,38 @@ def google_login(data: schemas.GoogleAuthRequest,
             db.add(models.UserProfile(user_id=user.id, avatar=picture))
             db.commit()
 
-    return {"access_token": security.create_access_token(user.id),
-            "token_type": "bearer"}
+    token = set_session_cookie(response, request, user.id)
+    return {"access_token": token, "token_type": "bearer"}
 
 
-bearer = HTTPBearer()
+# auto_error=False: the token may arrive as a Bearer header OR as
+# the httpOnly session cookie, so "no header" is not an error here.
+bearer = HTTPBearer(auto_error=False)
 
-def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
+def get_current_user(request: Request,
+                     creds: HTTPAuthorizationCredentials | None = Depends(bearer),
                      db: Session = Depends(get_db)):
+    token = creds.credentials if creds else None
+    via_cookie = False
+    if not token:
+        token = request.cookies.get(SESSION_COOKIE)
+        via_cookie = token is not None
+    if not token:
+        raise HTTPException(status_code=401, detail="Not signed in")
+
+    # CSRF guard: browsers attach cookies to cross-site requests
+    # automatically, so a cookie-authenticated mutation must prove
+    # it came from our own frontend by carrying a custom header a
+    # cross-site form cannot set. Bearer requests are exempt (an
+    # attacker site cannot attach an Authorization header either).
+    if (via_cookie
+            and request.method in ("POST", "PATCH", "PUT", "DELETE")
+            and request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE):
+        raise HTTPException(status_code=403,
+                            detail="Missing client header")
+
     try:
-        payload = jwt.decode(creds.credentials, security.SECRET_KEY,
+        payload = jwt.decode(token, security.SECRET_KEY,
                              algorithms=[security.ALGORITHM])
         user_id = int(payload["sub"])
     except (jwt.PyJWTError, KeyError, ValueError):
@@ -594,6 +868,7 @@ def create_post(data: schemas.PostCreate,
     db.add(post)
     db.commit()
     db.refresh(post)
+    invalidate_feed_cache()   # the new post shows up immediately
     return post_to_dict(post, current_user, db)
 
 @app.get("/posts", response_model=list[schemas.PostOut])
@@ -607,6 +882,17 @@ def list_posts(terms: str | None = None,
                offset: int = Query(0, ge=0),
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
+    # First page of the feed is the hot read; serve repeats from
+    # the TTL cache. The key includes the viewer because the
+    # payload carries viewer-specific fields (is_mine/i_requested).
+    cache_key = None
+    if offset == 0:
+        cache_key = (f"posts:{current_user.id}:{terms or ''}:"
+                     f"{(q or '').lower()}:{limit}")
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     query = (db.query(models.Post)
                .options(joinedload(models.Post.author),
                         defer(models.Post.image))
@@ -621,7 +907,10 @@ def list_posts(terms: str | None = None,
 
     posts = (query.order_by(models.Post.created_at.desc(), models.Post.id.desc())
                   .limit(limit).offset(offset).all())
-    return posts_to_dict(posts, current_user, db)
+    result = posts_to_dict(posts, current_user, db)
+    if cache_key is not None:
+        cache.set(cache_key, result, ttl=CACHE_TTL_SECONDS)
+    return result
 
 
 @app.get("/posts/{post_id}/image", response_model=schemas.PostImageOut)
@@ -694,6 +983,7 @@ def create_community(data: schemas.CommunityCreate,
     ))
     db.commit()
     db.refresh(community)
+    invalidate_community_cache()
     return community_to_dict(community, 1, "active", "admin")
 
 @app.get("/communities", response_model=list[schemas.CommunityOut])
@@ -703,6 +993,14 @@ def list_communities(q: str | None = None,
                      offset: int = Query(0, ge=0),
                      db: Session = Depends(get_db),
                      current_user: models.User = Depends(get_current_user)):
+    # Cached like the feed; key includes the viewer because
+    # my_status/my_role are viewer-specific.
+    cache_key = (f"communities:{current_user.id}:{(q or '').lower()}:"
+                 f"{int(mine)}:{limit}:{offset}")
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     query = db.query(models.Community)
     if q:
         query = query.filter(models.Community.name.ilike(f"%{q}%"))
@@ -744,6 +1042,7 @@ def list_communities(q: str | None = None,
     if mine:
         result = [r for r in result if r["my_status"] == "active"]
 
+    cache.set(cache_key, result, ttl=CACHE_TTL_SECONDS)
     return result
 
 
@@ -791,6 +1090,7 @@ def join_community(community_id: int,
         user_id=current_user.id, community_id=community_id,
         role="member", status=status))
     db.commit()
+    invalidate_community_cache()   # member count / my_status changed
     return {"status": status}
 
 
@@ -830,6 +1130,7 @@ def decide_join_request(community_id: int, user_id: int,
     else:
         db.delete(row)
     db.commit()
+    invalidate_community_cache()
     return {"result": data.action}
 
 
@@ -864,6 +1165,7 @@ def create_community_post(community_id: int,
     db.add(post)
     db.commit()
     db.refresh(post)
+    invalidate_feed_cache()
     return post_to_dict(post, current_user, db)
 
 
@@ -988,6 +1290,7 @@ def request_item(post_id: int,
     db.add(req)
     db.commit()
     db.refresh(req)
+    invalidate_feed_cache()   # i_requested flips on the card
     return request_to_dict(req, current_user,
                            avatar_for(db, post.author_id))
 
@@ -1088,6 +1391,7 @@ def act_on_request(request_id: int,
     req.status = new_status
     update_post_status(req, post)
     db.commit()
+    invalidate_feed_cache()   # item may leave/return to the feed
     db.refresh(req)
     other_id = req.requester_id if is_owner else post.author_id
     return request_to_dict(req, current_user, avatar_for(db, other_id))
@@ -1206,6 +1510,7 @@ def delete_post(post_id: int,
     db.query(models.BorrowRequest).filter(models.BorrowRequest.post_id == post.id).delete()
     db.delete(post)
     db.commit()
+    invalidate_feed_cache()
     return Response(status_code=204)
 
 
@@ -1421,6 +1726,7 @@ def update_profile(data: schemas.ProfileUpdate,
 
     db.commit()
     db.refresh(current_user)
+    invalidate_feed_cache()   # author name on cards may have changed
     return profile_to_dict(current_user, current_user, db)
 
 
@@ -1446,6 +1752,7 @@ def update_avatar(data: schemas.AvatarUpdate,
         db.add(profile)
     profile.avatar = avatar
     db.commit()
+    invalidate_feed_cache()   # author photo on cards changed
     return {"avatar": avatar}
 
 
