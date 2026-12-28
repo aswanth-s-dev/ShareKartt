@@ -1,8 +1,10 @@
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import text, func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, defer
 from starlette.middleware.base import BaseHTTPMiddleware
 import brotli
@@ -19,7 +21,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
 import models
@@ -75,8 +77,15 @@ def ensure_post_image_columns():
     })
 
 
+def ensure_user_google_columns():
+    ensure_columns("users", {
+        "google_sub": "VARCHAR(255)",
+    })
+
+
 ensure_tracking_columns()
 ensure_post_image_columns()
+ensure_user_google_columns()
 
 # Google sign-in is optional: it stays dormant (button hidden, endpoint
 # returns 503) until GOOGLE_CLIENT_ID is set in the environment. The
@@ -88,18 +97,6 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID") or None
 
 app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5500",
-     "http://localhost:5500",
-     "https://sharekart.onrender.com"],
-    # The session cookie is cross-site (frontend and API are different
-    # origins), so credentialed CORS is required -- and only safe
-    # because the origin list above is explicit, never "*".
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # ---------------------------------------------------------
 # Middleware: compression, security headers, auth rate
@@ -111,6 +108,42 @@ app.add_middleware(
 # rate limiter, then security headers, then compression,
 # then CORS.
 # ---------------------------------------------------------
+
+# Reject oversized request bodies before parsing them. The largest
+# legitimate body is a post with an item photo (~750 KB of base64);
+# 1 MB leaves headroom and stops multi-MB JSON being parsed/hashed.
+MAX_BODY_BYTES = 1024 * 1024
+
+
+async def body_size_limit(request, call_next):
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
+        return JSONResponse(status_code=413,
+                            content={"detail": "Request body too large"})
+    return await call_next(request)
+
+
+# Validation errors must not echo the submitted input back: FastAPI's
+# default 422 body includes it, which reflected passwords and whole
+# image payloads into responses (and any log that captured them).
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request, exc):
+    errors = [
+        {"type": error.get("type"), "loc": error.get("loc"),
+         "msg": error.get("msg")}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request, exc):
+    # Generic body (no internals), but still logged with the request
+    # id by the logging middleware, which now wraps this handler.
+    logger.exception("unhandled error")
+    return JSONResponse(status_code=500,
+                        content={"detail": "Internal server error"})
+
 
 # Compress larger responses: Brotli when the browser offers it
 # (Accept-Encoding: br -- every modern browser does, and it beats
@@ -134,9 +167,24 @@ class CompressionMiddleware:
             if name == b"accept-encoding":
                 accept = value.decode("latin-1").lower()
                 break
-        if "br" in accept:
+        # Parse Accept-Encoding properly: "br;q=0" means the client
+        # REFUSES Brotli, and a substring match would send it anyway.
+        offered = {}
+        for part in accept.split(","):
+            name, _, params = part.strip().partition(";")
+            quality = 1.0
+            for param in params.split(";"):
+                param = param.strip()
+                if param.startswith("q="):
+                    try:
+                        quality = float(param[2:])
+                    except ValueError:
+                        quality = 0.0
+            if name:
+                offered[name] = quality
+        if offered.get("br", 0) > 0:
             encoding = "br"
-        elif "gzip" in accept:
+        elif offered.get("gzip", 0) > 0:
             encoding = "gzip"
         else:
             await self.app(scope, receive, send)
@@ -181,6 +229,7 @@ class CompressionMiddleware:
 
 
 app.add_middleware(CompressionMiddleware, minimum_size=500)
+app.add_middleware(BaseHTTPMiddleware, dispatch=body_size_limit)
 
 
 async def security_headers(request, call_next):
@@ -207,7 +256,6 @@ async def security_headers(request, call_next):
     return response
 
 
-app.add_middleware(BaseHTTPMiddleware, dispatch=security_headers)
 
 # Rate limiting for the auth endpoints only. Login and register are
 # the endpoints an attacker would hammer (password guessing, fake
@@ -229,11 +277,14 @@ def reset_auth_rate_limits():
 
 
 def _client_ip(request):
-    # Behind Render's proxy the real client IP is the first entry of
-    # X-Forwarded-For; locally there is no proxy, so use the socket.
+    # Behind Render's proxy, X-Forwarded-For is "client-supplied
+    # entries..., real client IP": the proxy APPENDS the address it
+    # saw, so the LAST entry is the trustworthy one. Taking the first
+    # entry (the old code) let anyone rotate a fake header to bypass
+    # the rate limit, or spoof a victim's IP to lock them out.
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        return forwarded.split(",")[0].strip()
+        return forwarded.split(",")[-1].strip()
     return request.client.host if request.client else "unknown"
 
 
@@ -252,10 +303,17 @@ async def auth_rate_limit(request, call_next):
                 headers={"Retry-After": str(retry_after)},
             )
         attempts.append(now)
+        # Bound memory: spoofed/rotating IPs must not grow this dict
+        # forever. Past the cap, drop entries whose window expired.
+        if len(_auth_attempts) > 10000:
+            for ip in [ip for ip, dq in _auth_attempts.items()
+                       if not dq or dq[-1] <= now - AUTH_RATE_LIMIT_WINDOW]:
+                del _auth_attempts[ip]
     return await call_next(request)
 
 
 app.add_middleware(BaseHTTPMiddleware, dispatch=auth_rate_limit)
+app.add_middleware(BaseHTTPMiddleware, dispatch=security_headers)
 
 # Structured request logging: one JSON line per request with the
 # method, path, status, how long it took, and a request ID. Reading
@@ -302,6 +360,25 @@ async def log_requests(request, call_next):
 
 app.add_middleware(BaseHTTPMiddleware, dispatch=log_requests)
 
+# CORS outermost so even 429/500 responses carry CORS headers the
+# browser will let the frontend read. Dev origins are opt-in via
+# ALLOW_LOCALHOST_CORS=1 (local .env only): in production, allowing
+# localhost would let any process on a visitor's machine call this
+# API with their cookie and read the responses.
+_cors_origins = ["https://sharekart.onrender.com"]
+if os.getenv("ALLOW_LOCALHOST_CORS") == "1":
+    _cors_origins += ["http://127.0.0.1:5500", "http://localhost:5500"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    # The session cookie is cross-site (frontend and API are different
+    # origins), so credentialed CORS is required -- and only safe
+    # because the origin list above is explicit, never "*".
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # ---------------------------------------------------------
 # In-process TTL cache (the honest free-tier "Redis")
 #
@@ -338,7 +415,8 @@ class TTLCache:
     """
 
     def __init__(self):
-        self._store = {}          # key -> (expires_at, value)
+        self._store = OrderedDict()  # key -> (expires_at, value), LRU order
+        self.max_entries = 500
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
@@ -352,12 +430,19 @@ class TTLCache:
                 self.misses += 1
                 return None
             self.hits += 1
+            self._store.move_to_end(key)
             return copy.deepcopy(entry[1])
 
     def set(self, key, value, ttl=45):
         with self._lock:
             self._store[key] = (time.monotonic() + ttl,
                                 copy.deepcopy(value))
+            self._store.move_to_end(key)
+            # Cap memory: keys embed viewer + search text, so an
+            # authenticated user could otherwise fill RAM with
+            # unique searches. Evict least-recently-used entries.
+            while len(self._store) > self.max_entries:
+                self._store.popitem(last=False)
 
     def invalidate(self, prefix):
         with self._lock:
@@ -373,6 +458,14 @@ class TTLCache:
 
 cache = TTLCache()
 CACHE_TTL_SECONDS = 45
+
+
+def like_pattern(text_value):
+    """Substring pattern for ILIKE with wildcards escaped, so a
+    search for "%" finds a literal percent, not everything."""
+    escaped = (text_value.replace("\\", "\\\\")
+                         .replace("%", "\\%").replace("_", "\\_"))
+    return f"%{escaped}%"
 
 
 def invalidate_feed_cache():
@@ -470,7 +563,13 @@ def register(user: schemas.UserCreate, request: Request,
         password_hash=security.hash_password(user.password),
     )
     db.add(new_user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two registrations for the same email raced; the unique
+        # constraint caught the loser. That is a 409, not a 500.
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Email already registered")
     db.refresh(new_user)
     # Registering signs you straight in (session cookie); the
     # response shape is unchanged for API clients.
@@ -481,7 +580,12 @@ def register(user: schemas.UserCreate, request: Request,
 def login(data: schemas.LoginRequest, request: Request,
           response: Response, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.email == data.email.lower()).first()
-    if not user or not security.verify_password(data.password, user.password_hash):
+    if not user:
+        # Verify against a dummy hash so "no such account" takes as
+        # long as "wrong password" (timing must not enumerate emails).
+        security.verify_password(data.password, security.DUMMY_HASH)
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not security.verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     # Cookie for the browser, token in the body for Bearer clients.
     token = set_session_cookie(response, request, user.id)
@@ -499,7 +603,6 @@ def logout(request: Request, response: Response):
     sign you out behind your back.
     """
     if (request.cookies.get(SESSION_COOKIE)
-            and not request.headers.get("authorization")
             and request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE):
         raise HTTPException(status_code=403,
                             detail="Missing client header")
@@ -557,21 +660,47 @@ def google_login(data: schemas.GoogleAuthRequest, request: Request,
             status_code=401,
             detail="Your Google account email is not verified")
 
+    google_sub = claims.get("sub")
     user = db.query(models.User).filter(models.User.email == email).first()
+    if user and user.google_sub and google_sub and user.google_sub != google_sub:
+        # This email was linked to a different Google account before;
+        # an email reassignment must not inherit the account.
+        raise HTTPException(status_code=401,
+                            detail="This account is linked to a different Google account")
+    if user and not user.google_sub:
+        # First Google link to an existing (password) account. Email
+        # ownership is now proven by Google, but the password was set
+        # by whoever registered first -- and registration does not
+        # verify email, so it may be a squatter who pre-registered
+        # this address. Invalidate that password and record the
+        # Google subject id; from now on Google sign-in is the way in
+        # (the legitimate owner just proved they control the email).
+        user.google_sub = google_sub
+        user.password_hash = security.hash_password(secrets.token_hex(32))
+        db.commit()
     if not user:
         # First Google sign-in: create the account. password_hash is
         # NOT NULL, so store the hash of a long random secret nobody
         # knows -- the account simply has no usable password, and
-        # password login can never match it. (Linking choice: a
-        # verified Google email matching an existing account signs
-        # into that account, and its password keeps working too.)
+        # password login can never match it. (Linking an existing
+        # password account is handled above: the old password is
+        # invalidated, because it may belong to a squatter.)
         user = models.User(
             name=(claims.get("name") or email.split("@")[0])[:100],
             email=email,
             password_hash=security.hash_password(secrets.token_hex(32)),
+            google_sub=google_sub,
         )
         db.add(user)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            user = db.query(models.User).filter(
+                models.User.email == email).first()
+            if not user:
+                raise HTTPException(status_code=409,
+                                    detail="Account already exists; try again")
         db.refresh(user)
 
         # Seed the profile picture from Google, if there is one. It is
@@ -872,8 +1001,8 @@ def create_post(data: schemas.PostCreate,
     return post_to_dict(post, current_user, db)
 
 @app.get("/posts", response_model=list[schemas.PostOut])
-def list_posts(terms: str | None = None,
-               q: str | None = None,
+def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$"),
+               q: str | None = Query(None, max_length=100),
                # Pagination: ?limit=20&offset=40 returns items 41-60.
                # The default matches the old fixed cap, so existing
                # clients see exactly what they saw before. The bounds
@@ -903,7 +1032,7 @@ def list_posts(terms: str | None = None,
     if terms:
         query = query.filter(models.Post.terms == terms)
     if q:
-        query = query.filter(models.Post.title.ilike(f"%{q}%"))
+        query = query.filter(models.Post.title.ilike(like_pattern(q), escape="\\"))
 
     posts = (query.order_by(models.Post.created_at.desc(), models.Post.id.desc())
                   .limit(limit).offset(offset).all())
@@ -981,13 +1110,18 @@ def create_community(data: schemas.CommunityCreate,
         role="admin",
         status="active",
     ))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409,
+                            detail="A community with this name already exists")
     db.refresh(community)
     invalidate_community_cache()
     return community_to_dict(community, 1, "active", "admin")
 
 @app.get("/communities", response_model=list[schemas.CommunityOut])
-def list_communities(q: str | None = None,
+def list_communities(q: str | None = Query(None, max_length=100),
                      mine: bool = False,
                      limit: int = Query(50, ge=1, le=100),
                      offset: int = Query(0, ge=0),
@@ -1002,8 +1136,16 @@ def list_communities(q: str | None = None,
         return cached
 
     query = db.query(models.Community)
+    if mine:
+        # Filter BEFORE pagination, or a joined community that sorts
+        # beyond page 1 silently disappears from "mine".
+        query = (query.join(models.CommunityMember,
+                            models.CommunityMember.community_id
+                            == models.Community.id)
+                      .filter(models.CommunityMember.user_id == current_user.id,
+                              models.CommunityMember.status == "active"))
     if q:
-        query = query.filter(models.Community.name.ilike(f"%{q}%"))
+        query = query.filter(models.Community.name.ilike(like_pattern(q), escape="\\"))
     communities = (query.order_by(models.Community.name)
                         .limit(limit).offset(offset).all())
 
@@ -1038,9 +1180,6 @@ def list_communities(q: str | None = None,
             my_row.status if my_row else None,
             my_row.role if my_row else None,
         ))
-
-    if mine:
-        result = [r for r in result if r["my_status"] == "active"]
 
     cache.set(cache_key, result, ttl=CACHE_TTL_SECONDS)
     return result
@@ -1089,7 +1228,12 @@ def join_community(community_id: int,
     db.add(models.CommunityMember(
         user_id=current_user.id, community_id=community_id,
         role="member", status=status))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409,
+                            detail="You already joined or requested this community")
     invalidate_community_cache()   # member count / my_status changed
     return {"status": status}
 
@@ -1158,7 +1302,8 @@ def create_community_post(community_id: int,
         terms=data.terms if data.kind == "offer" else None,
         title=data.title.strip(),
         description=data.description,
-        price=data.price if data.terms == "rent" else None,
+        price=(data.price if data.kind == "offer" and data.terms == "rent"
+               else None),
         image=image,
         image_thumb=image_thumb,
     )
@@ -1171,7 +1316,7 @@ def create_community_post(community_id: int,
 
 @app.get("/communities/{community_id}/posts", response_model=list[schemas.PostOut])
 def list_community_posts(community_id: int,
-                         kind: str | None = None,
+                         kind: str | None = Query(None, pattern="^(offer|request)$"),
                          limit: int = Query(50, ge=1, le=100),
                          offset: int = Query(0, ge=0),
                          db: Session = Depends(get_db),
@@ -1248,7 +1393,7 @@ def request_to_dict(r, viewer, other_avatar=None):
     }
 
 
-def update_post_status(req, post):
+def update_post_status(req, post, previous_status=None):
     # keep the item's own status in step with its request
     if req.status == "approved":
         post.status = "reserved"
@@ -1259,7 +1404,13 @@ def update_post_status(req, post):
         post.status = "given"
     elif req.status == "returned":
         post.status = "open"
-    elif req.status in ("cancelled", "declined") and post.status == "reserved":
+    elif (req.status in ("cancelled", "declined")
+            and previous_status == "approved"
+            and post.status == "reserved"):
+        # Only the request that RESERVED the item can release it.
+        # Declining/cancelling some other pending request must not
+        # reopen an item promised to someone else (that allowed a
+        # second approval and double handover).
         post.status = "open"
 
 
@@ -1336,6 +1487,15 @@ def act_on_request(request_id: int,
     req = db.get(models.BorrowRequest, request_id)
     if not req:
         raise HTTPException(status_code=404, detail="Request not found")
+    if engine.dialect.name == "postgresql":
+        # Lock the request + post rows so two concurrent actions
+        # (approve in two tabs) cannot both pass the status checks.
+        req = (db.query(models.BorrowRequest)
+                 .filter(models.BorrowRequest.id == request_id)
+                 .with_for_update().first())
+        db.query(models.Post).filter(
+            models.Post.id == req.post_id).with_for_update().first()
+        db.refresh(req)
 
     post = req.post
     is_owner = post.author_id == current_user.id
@@ -1388,8 +1548,9 @@ def act_on_request(request_id: int,
     elif data.action == "return":
         req.returned_at = now
 
+    previous_status = req.status
     req.status = new_status
-    update_post_status(req, post)
+    update_post_status(req, post, previous_status)
     db.commit()
     invalidate_feed_cache()   # item may leave/return to the feed
     db.refresh(req)
@@ -1437,7 +1598,12 @@ def offer_help(post_id: int,
     offer = models.HelpOffer(post_id=post.id, helper_id=current_user.id,
                              message=(data.message or "").strip() or None)
     db.add(offer)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409,
+                            detail="You already offered help on this request")
     db.refresh(offer)
     return offer_to_dict(offer, avatar_for(db, current_user.id))
 
@@ -1543,10 +1709,14 @@ def list_messages(request_id: int,
     rows = (db.query(models.Message)
               .options(joinedload(models.Message.sender))
               .filter(models.Message.request_id == req.id)
-              .order_by(models.Message.created_at, models.Message.id)
+              # Latest 200, then flipped back to reading order --
+              # oldest-first with LIMIT made newer messages
+              # unreachable once a chat passed 200.
+              .order_by(models.Message.created_at.desc(),
+                        models.Message.id.desc())
               .limit(200)
               .all())
-    return [message_to_dict(m, current_user) for m in rows]
+    return [message_to_dict(m, current_user) for m in reversed(rows)]
 
 
 @app.post("/requests/{request_id}/messages", response_model=schemas.MessageOut, status_code=201)
@@ -1632,10 +1802,11 @@ def list_offer_messages(offer_id: int,
     rows = (db.query(models.OfferMessage)
               .options(joinedload(models.OfferMessage.sender))
               .filter(models.OfferMessage.offer_id == offer.id)
-              .order_by(models.OfferMessage.created_at, models.OfferMessage.id)
+              .order_by(models.OfferMessage.created_at.desc(),
+                        models.OfferMessage.id.desc())
               .limit(200)
               .all())
-    return [message_to_dict(m, current_user) for m in rows]
+    return [message_to_dict(m, current_user) for m in reversed(rows)]
 
 
 @app.post("/offers/{offer_id}/messages", response_model=schemas.MessageOut, status_code=201)

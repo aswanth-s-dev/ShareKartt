@@ -65,8 +65,11 @@ python -m http.server 5500
 
 Then open <http://127.0.0.1:5500>. When the page is served from
 localhost, `script.js` talks to the API at `http://127.0.0.1:8000`;
-anywhere else it uses the deployed API. CORS in `main.py` allows the
-Live Server origins and the deployed frontend.
+anywhere else it uses the deployed API. For local API development set
+`ALLOW_LOCALHOST_CORS=1` in `backend/.env` so CORS allows the Live
+Server origin; production allows only the deployed frontend origin
+(localhost origins would let any process on a visitor's machine call
+the API with their session cookie).
 
 ### Environment variables
 
@@ -78,6 +81,7 @@ See `backend/.env.example`. **Never commit real values.**
 | `DATABASE_URL` | PostgreSQL connection string from Neon, or `sqlite:///./sharekart.db` locally |
 | `SECRET_KEY`   | Signs login tokens (JWTs). Generate: `python -c "import secrets; print(secrets.token_hex(32))"`. Changing it logs everyone out |
 | `GOOGLE_CLIENT_ID` | Optional. Enables "Continue with Google" (see below). Public by design, not a secret; unset = feature off |
+| `ALLOW_LOCALHOST_CORS` | Local dev only (`1` in `backend/.env`). Never set in production |
 
 The API fails fast at startup with a clear message if `DATABASE_URL` or
 `SECRET_KEY` is missing. `GOOGLE_CLIENT_ID` is the only optional one.

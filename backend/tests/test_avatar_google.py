@@ -126,6 +126,7 @@ def fake_claims(**overrides):
         "email": "newperson@example.com",
         "email_verified": True,
         "name": "New Person",
+        "sub": "google-sub-123",
         "picture": "https://lh3.googleusercontent.com/a/photo",
     }
     claims.update(overrides)
@@ -184,10 +185,15 @@ def test_google_existing_user_links_by_verified_email(client, monkeypatch):
     assert me["id"] == user_id
     assert me["name"] == "Existing"  # Google name does not overwrite
 
-    # Password login still works for the linked account
+    # First Google link invalidates the pre-existing password: it was
+    # set by whoever registered first, and registration does not
+    # verify email, so it may belong to a squatter. Google (which just
+    # proved email ownership) is now the way into this account.
     login = client.post("/auth/login", json={
         "email": "existing@example.com", "password": "test-password-123"})
-    assert login.status_code == 200
+    assert login.status_code == 401
+    again = client.post("/auth/google", json={"credential": "fake"})
+    assert again.status_code == 200
 
 
 def test_google_rejections(client, monkeypatch):

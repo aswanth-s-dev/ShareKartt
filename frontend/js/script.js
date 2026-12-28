@@ -106,6 +106,8 @@ function slowRequestFinished() {
 // always restores, including after errors, when used with finally.
 function setBusy(button, label) {
     if (!button) { return function () {}; }
+    if (button.dataset.busy) { return function () {}; }  // already busy: keep original label/state
+    button.dataset.busy = "1";
     const original = button.innerHTML;
     const wasDisabled = button.disabled;
     button.disabled = true;
@@ -116,6 +118,7 @@ function setBusy(button, label) {
     return function () {
         if (restored) { return; }
         restored = true;
+        delete button.dataset.busy;
         button.disabled = wasDisabled;
         button.removeAttribute("aria-busy");
         button.innerHTML = original;
@@ -330,6 +333,9 @@ function fileToAvatarDataUrl(file) {
         img.onload = function () {
             URL.revokeObjectURL(url);
             try {
+                if (img.naturalWidth * img.naturalHeight > 40000000) {
+                    throw new Error("too many pixels");
+                }
                 const crop = avatarCropRect(img.naturalWidth, img.naturalHeight, 256);
                 const canvas = document.createElement("canvas");
                 canvas.width = crop.size;
@@ -402,6 +408,9 @@ function fileToItemImages(file) {
         img.onload = function () {
             URL.revokeObjectURL(url);
             try {
+                if (img.naturalWidth * img.naturalHeight > 40000000) {
+                    throw new Error("too many pixels");
+                }
                 const crop = itemCropRect(img.naturalWidth, img.naturalHeight);
                 function render(width, quality) {
                     const w = Math.min(width, crop.sw);
@@ -484,8 +493,13 @@ function attachItemPhotoPicker(field, state) {
         remove.hidden = !src;
     }
 
+    // Generation counter: removing/resetting while a photo is still
+    // processing must not let the finished photo resurrect into the
+    // (possibly next) form.
+    let generation = 0;
     pick.addEventListener("click", function () { input.click(); });
     remove.addEventListener("click", function () {
+        generation++;
         state.image = null;
         state.image_thumb = null;
         input.value = "";
@@ -494,15 +508,22 @@ function attachItemPhotoPicker(field, state) {
     input.addEventListener("change", async function () {
         const file = input.files && input.files[0];
         if (!file) { return; }
+        const gen = ++generation;
+        state.processing = true;
+        remove.disabled = true;
         const restore = setBusy(pick, "Preparing\u2026");
         try {
             const images = await fileToItemImages(file);
-            state.image = images.image;
-            state.image_thumb = images.image_thumb;
+            if (gen === generation) {
+                state.image = images.image;
+                state.image_thumb = images.image_thumb;
+            }
             refresh();
         } catch (error) {
-            toast(error.message, "error");
+            if (gen === generation) { toast(error.message, "error"); }
         } finally {
+            state.processing = false;
+            remove.disabled = false;
             restore();
             refresh();
             input.value = "";
@@ -511,6 +532,7 @@ function attachItemPhotoPicker(field, state) {
 
     refresh();
     return function reset() {
+        generation++;
         state.image = null;
         state.image_thumb = null;
         input.value = "";
@@ -972,21 +994,25 @@ function openItemDetail(post, trigger, focusRequest) {
         const messageBox = form.querySelector("#itemRequestMessage");
         attachCounter(messageBox);
 
+        let sending = false;
         // The guidelines checkbox is the gate: no tick, no request.
+        // While sending it must not re-enable the busy submit button.
         agree.addEventListener("change", function () {
-            submit.disabled = !agree.checked;
+            if (!sending) { submit.disabled = !agree.checked; }
         });
 
         form.addEventListener("submit", async function (event) {
             event.preventDefault();
-            if (!agree.checked) { return; }
+            if (!agree.checked || sending) { return; }
+            sending = true;
+            agree.disabled = true;
             const restore = setBusy(submit, "Sending…");
             try {
                 const created = await api("/posts/" + post.id + "/requests", {
                     method: "POST",
                     body: JSON.stringify({ message: messageBox.value.trim() || null })
                 });
-                if (!created) { restore(); return; }
+                if (!created) { sending = false; agree.disabled = false; restore(); return; }
                 post.i_requested = true;
                 // Flip every borrow button for this item on the page
                 // to its disabled "Request sent" state.
@@ -1002,6 +1028,8 @@ function openItemDetail(post, trigger, focusRequest) {
                       "follow progress in Tracking.", "success");
             } catch (error) {
                 // Includes the 409 "already have an open request".
+                sending = false;
+                agree.disabled = false;
                 toast(error.message, "error");
                 restore();
                 submit.disabled = !agree.checked;
@@ -1150,9 +1178,21 @@ async function fetchWithTimeout(url, options = {}) {
     }
 }
 
+// Pages that need a login
+const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html"];
+const currentPage = window.location.pathname.split("/").pop() || "index.html";
+
 // Talk to the backend. Sends the session cookie, and turns errors
 // into readable messages.
 async function api(path, options = {}) {
+
+    // Signed out on a protected page: the redirect to login is
+    // already happening. Never fire doomed requests (whose 401s
+    // would flash a misleading "session expired" at a visitor who
+    // was never signed in); just never resolve.
+    if (protectedPages.includes(currentPage) && !isSignedIn()) {
+        return new Promise(function () {});
+    }
 
     let response;
 
@@ -1176,10 +1216,14 @@ async function api(path, options = {}) {
         throw new Error("Cannot reach the server. Is the backend running?");
     }
 
-    // Token expired or invalid: explain, then go to login
+    // Token expired or invalid: explain, go to login, and THROW so
+    // callers cannot mistake it for success (the old null return
+    // produced false "deleted"/"saved" toasts and TypeErrors).
     if (response.status === 401) {
         sessionExpired();
-        return null;
+        const error = new Error("Your session expired. Please sign in again.");
+        error.sessionExpired = true;
+        throw error;
     }
 
     const data = await response.json().catch(function () { return null; });
@@ -1197,13 +1241,26 @@ async function api(path, options = {}) {
     return data;
 }
 
-// Pages that need a login
-const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html"];
-const currentPage = window.location.pathname.split("/").pop() || "index.html";
-
 if (protectedPages.includes(currentPage) && !isSignedIn()) {
     window.location.href = "login.html";
 }
+
+// Another tab signed out (or in as someone else): do not keep
+// showing/acting on the old identity here.
+window.addEventListener("storage", function (event) {
+    if (event.key === "sharekart_signed_in"
+            && protectedPages.includes(currentPage) && !isSignedIn()) {
+        window.location.href = "login.html";
+    }
+});
+// Back-button restore from bfcache after sign-out must not show a
+// fully rendered protected page.
+window.addEventListener("pageshow", function (event) {
+    if (event.persisted && protectedPages.includes(currentPage)
+            && !isSignedIn()) {
+        window.location.href = "login.html";
+    }
+});
 
 // Ask the backend who the token belongs to
 async function loadCurrentUser() {
@@ -1244,16 +1301,25 @@ if (protectedPages.includes(currentPage)) {
     // fails (offline) -- the cookie expires within the hour anyway.
     document.querySelectorAll('a[href="login.html"]').forEach(function (link) {
         link.addEventListener("click", async function (event) {
+            // Ctrl/middle-click opens a new tab; that must not log out.
+            if (event.metaKey || event.ctrlKey || event.shiftKey
+                    || event.altKey || event.button === 1) { return; }
             event.preventDefault();
             try {
-                await fetchWithTimeout(API_URL + "/auth/logout", {
+                const response = await fetchWithTimeout(API_URL + "/auth/logout", {
                     method: "POST",
                     credentials: "include",
                     headers: { "X-ShareKart-Client": "web" }
                 });
-            } catch (error) { /* still sign out locally */ }
+                if (!response.ok) { throw new Error("logout failed"); }
+            } catch (error) {
+                // Cookie still valid: going to login would bounce
+                // straight back via its /me probe. Stay and say so.
+                toast("Could not sign out. Check your connection and try again.", "error");
+                return;
+            }
             clearSignedIn();
-            window.location.href = "login.html";
+            window.location.href = "login.html?signedout=1";
         });
     });
 
@@ -1292,14 +1358,20 @@ if (loginForm) {
 
     // A still-valid session cookie means no form needed. (Also
     // covers the flag being cleared while the cookie lives on.)
-    fetchWithTimeout(API_URL + "/me", { credentials: "include" })
-        .then(function (response) {
-            if (response.ok) {
-                markSignedIn();
-                window.location.href = "index.html";
-            }
-        })
-        .catch(function () { /* stay on the form */ });
+    // Skipped right after an explicit sign-out, and ignored once the
+    // user starts typing/submitting (they may be switching accounts).
+    let loginTouched = false;
+    loginForm.addEventListener("input", function () { loginTouched = true; });
+    if (!/[?&]signedout=1/.test(window.location.search)) {
+        fetchWithTimeout(API_URL + "/me", { credentials: "include" })
+            .then(function (response) {
+                if (response.ok && !loginTouched) {
+                    markSignedIn();
+                    window.location.href = "index.html";
+                }
+            })
+            .catch(function () { /* stay on the form */ });
+    }
 
     // If we arrived here because a session expired, say so.
     try {
@@ -1550,11 +1622,13 @@ if (feed) {
     /* ----- talking to the backend ----- */
 
     async function loadPosts() {
-        const path = searchText.trim()
-            ? "/posts?q=" + encodeURIComponent(searchText.trim())
+        const asked = searchText.trim();
+        const path = asked
+            ? "/posts?q=" + encodeURIComponent(asked)
             : "/posts";
         const data = await api(path);
-        if (data) { posts = data; }
+        // A slower earlier search must not overwrite newer results.
+        if (data && asked === searchText.trim()) { posts = data; }
     }
 
     async function refreshFeed() {
@@ -1931,23 +2005,30 @@ if (communityApp) {
     /* ----- talking to the backend ----- */
 
     async function loadCommunities() {
-        const path = query.trim()
-            ? "/communities?q=" + encodeURIComponent(query.trim())
+        const asked = query.trim();
+        const path = asked
+            ? "/communities?q=" + encodeURIComponent(asked)
             : "/communities";
         const data = await api(path);
-        if (data) { communities = data; }
+        if (data && asked === query.trim()) { communities = data; }
     }
 
     async function loadDetailData() {
-        const c = findCommunity(openId);
+        const id = openId;   // discard results if user moved on
+        const c = findCommunity(id);
         detailError = null;
         try {
-            posts = (await api("/communities/" + openId + "/posts")) || [];
-            members = (await api("/communities/" + openId + "/members")) || [];
-            joinRequests = (c && c.my_role === "admin")
-                ? ((await api("/communities/" + openId + "/requests")) || [])
+            const loadedPosts = (await api("/communities/" + id + "/posts")) || [];
+            const loadedMembers = (await api("/communities/" + id + "/members")) || [];
+            const loadedRequests = (c && c.my_role === "admin")
+                ? ((await api("/communities/" + id + "/requests")) || [])
                 : [];
+            if (id !== openId) { return; }
+            posts = loadedPosts;
+            members = loadedMembers;
+            joinRequests = loadedRequests;
         } catch (error) {
+            if (id !== openId) { return; }
             posts = [];
             members = [];
             joinRequests = [];
@@ -1989,7 +2070,7 @@ if (communityApp) {
                                 (c.my_role === "admin" ? '<span class="role-badge">Admin</span>' : '') +
                             '</h3>' +
                             '<p class="c-meta">' + escapeHtml(prettyKind(c.kind)) + ' &middot; ' +
-                                c.member_count.toLocaleString() + ' members</p>' +
+                                (c.member_count || 0).toLocaleString() + ' members</p>' +
                         '</div>' +
                     '</div>' +
                     '<p class="c-desc">' + escapeHtml(c.description || "") + '</p>' +
@@ -2095,7 +2176,7 @@ if (communityApp) {
         const info = typeInfo[post.terms] || typeInfo.lend;
 
         return (
-            '<article class="post-card clickable type-' + (post.terms || "lend") + '"' + cardAttrs(post) + '>' +
+            '<article class="post-card clickable type-' + escapeHtml(post.terms || "lend") + '"' + cardAttrs(post) + '>' +
                 postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
@@ -2250,7 +2331,7 @@ if (communityApp) {
                     '<h1>' + escapeHtml(c.name) +
                         (isAdmin ? '<span class="role-badge">Admin</span>' : '') + '</h1>' +
                     '<p class="c-meta">' + escapeHtml(prettyKind(c.kind)) + ' &middot; ' +
-                        c.member_count.toLocaleString() + ' members</p>' +
+                        (c.member_count || 0).toLocaleString() + ' members</p>' +
                     '<p class="detail-desc">' + escapeHtml(c.description || "") + '</p>' +
                 '</div>' +
             '</div>' +
@@ -2292,6 +2373,7 @@ if (communityApp) {
         showView("detail");
         detailView.innerHTML = '<p class="note">Loading...</p>';
         await loadDetailData();
+        if (openId !== id) { return; }
         renderDetail();
         window.scrollTo(0, 0);
     }
@@ -2688,6 +2770,10 @@ if (chatApp) {
         '<p id="chatNotice" class="community-notice" role="status" hidden></p>'
     );
     const chatNotice = document.getElementById("chatNotice");
+    // Optimistic actions in flight, keyed by conversation. Lives
+    // outside the conversation objects because polling replaces
+    // those every 4s (which used to re-enable the buttons mid-action).
+    const pendingActions = new Map();   // key -> optimistic status
 
     function notify(text, type) {
         // Toasts float above the page, so feedback is visible
@@ -2724,6 +2810,13 @@ if (chatApp) {
             };
         });
 
+        // Keep the optimistic status while its action is in flight;
+        // the server copy still shows the old one until it lands.
+        borrow.forEach(function (c) {
+            if (pendingActions.has(c.key)) {
+                c.status = pendingActions.get(c.key);
+            }
+        });
         conversations = borrow.concat(offers).sort(function (a, b) {
             return toDate(b.createdAt) - toDate(a.createdAt);
         });
@@ -2743,7 +2836,14 @@ if (chatApp) {
             const lastId = function (rows) { return rows.length ? rows[rows.length - 1].id : 0; };
             // Keep not-yet-confirmed optimistic messages: a poll
             // landing mid-send must not make your message vanish.
-            const pending = messages.filter(function (m) { return m.pending; });
+            const pending = messages.filter(function (m) {
+                if (!m.pending) { return false; }
+                // Poll already has the server copy: drop the twin.
+                return !data.some(function (row) {
+                    return row.mine && row.body === m.body
+                        && Math.abs(toDate(row.created_at) - toDate(m.created_at)) < 120000;
+                });
+            });
             const merged = data.concat(pending);
             const changed = forceBottom || merged.length !== messages.length || lastId(data) !== lastId(messages.filter(function (m) { return !m.pending; }));
 
@@ -2796,9 +2896,10 @@ if (chatApp) {
         noConversations.hidden = items.length !== 0;
     }
 
-    function actionButton(action, label, primary) {
+    function actionButton(action, label, primary, disabled) {
         return '<button type="button" class="mini-btn' + (primary ? ' primary' : '') +
-               '" data-act="' + action + '">' + label + '</button>';
+               '" data-act="' + action + '"' + (disabled ? ' disabled aria-busy="true"' : '') +
+               '>' + label + '</button>';
     }
 
     // The status badge plus the buttons that this person may press right now
@@ -2809,16 +2910,16 @@ if (chatApp) {
         // Help offers are chat only, so they have no buttons
         if (c.kind === "borrow") {
             if (c.owner && c.status === "pending") {
-                actions = actionButton("approve", "Approve", true) + actionButton("decline", "Decline", false);
+                actions = actionButton("approve", "Approve", true, pendingActions.has(c.key)) + actionButton("decline", "Decline", false, pendingActions.has(c.key));
             }
             if (c.owner && c.status === "approved") {
-                actions = actionButton("handover", c.terms === "giveaway" ? "Mark as given" : "Mark as handed over", true);
+                actions = actionButton("handover", c.terms === "giveaway" ? "Mark as given" : "Mark as handed over", true, pendingActions.has(c.key));
             }
             if (c.owner && c.status === "active" && c.terms !== "giveaway") {
-                actions = actionButton("return", "Mark as returned", true);
+                actions = actionButton("return", "Mark as returned", true, pendingActions.has(c.key));
             }
             if (!c.owner && (c.status === "pending" || c.status === "approved")) {
-                actions = actionButton("cancel", "Cancel request", false);
+                actions = actionButton("cancel", "Cancel request", false, pendingActions.has(c.key));
             }
         }
 
@@ -2928,8 +3029,8 @@ if (chatApp) {
         if (!button || !c || c.kind !== "borrow") { return; }
 
         const action = button.dataset.act;
+        if (pendingActions.has(c.key)) { return; }   // one at a time, poll-proof
         if (!confirmAction(action, c.terms)) { return; }
-        if (c.pendingAction) { return; }   // one optimistic action at a time
 
         const previousStatus = c.status;
         try {
@@ -2937,8 +3038,8 @@ if (chatApp) {
                 function () {
                     // Show the new status (and its next-step/buttons)
                     // immediately; the server confirms behind it.
-                    c.pendingAction = true;
                     c.status = predictedStatus(action, c.terms);
+                    pendingActions.set(c.key, c.status);
                     renderConversations();
                     renderContext(c);
                 },
@@ -2949,18 +3050,20 @@ if (chatApp) {
                     });
                 },
                 function () {
-                    c.status = previousStatus;
+                    pendingActions.delete(c.key);
+                    const current = findConversation(c.key) || c;
+                    current.status = previousStatus;
                     renderConversations();
-                    renderContext(c);
+                    renderContext(current);
                 }
             );
-            c.pendingAction = false;
+            pendingActions.delete(c.key);
             await loadConversations();
             renderConversations();
             renderContext(findConversation(activeKey));
             notify(doneText[action], "success");
         } catch (error) {
-            c.pendingAction = false;
+            pendingActions.delete(c.key);
             notify(error.message, "error");
         }
     });
@@ -3002,7 +3105,9 @@ if (chatApp) {
                 function () {
                     messages = messages.filter(function (m) { return m !== temp; });
                     if (key === activeKey) {
-                        chatInput.value = text;   // nothing typed is lost
+                        // Restore the failed text, but never clobber
+                        // something newer the user already typed.
+                        if (!chatInput.value) { chatInput.value = text; }
                         renderMessages(true);
                     }
                 }
@@ -3028,9 +3133,15 @@ if (chatApp) {
     });
 
     // Every 4 seconds: look for new messages, new conversations and changed statuses
+    let pollRunning = false;
     setInterval(async function () {
 
-        if (document.hidden) { return; }
+        if (document.hidden || pollRunning) { return; }
+        pollRunning = true;
+        try { await pollOnce(); } finally { pollRunning = false; }
+    }, 4000);
+
+    async function pollOnce() {
 
         try {
             const before = JSON.stringify(conversations);
@@ -3046,8 +3157,7 @@ if (chatApp) {
         }
 
         await loadMessages(false);
-
-    }, 4000);
+    }
 
     /* ----- start ----- */
 
@@ -3284,6 +3394,7 @@ if (profileApp) {
 
     async function start() {
 
+        const wantedHash = window.location.hash;
         editing = false;
         pendingAvatar = undefined;
         profileApp.innerHTML = '<p class="note">Loading profile...</p>';
@@ -3297,6 +3408,7 @@ if (profileApp) {
                 api("/users/" + wanted + "/posts")
             ]);
 
+            if (window.location.hash !== wantedHash) { return; }  // moved on
             profile = results[0];
             posts = results[1] || [];
             document.title = profile.name + " | ShareKart";
@@ -3408,9 +3520,12 @@ if (profileApp) {
     profileApp.addEventListener("change", async function (event) {
         if (event.target.id !== "pAvatarFile") { return; }
         const file = event.target.files && event.target.files[0];
+        event.target.value = "";   // same file can be re-chosen after an error
         if (!file) { return; }
         try {
-            pendingAvatar = await fileToAvatarDataUrl(file);
+            const dataUrl = await fileToAvatarDataUrl(file);
+            if (!editing) { return; }   // edit form closed meanwhile
+            pendingAvatar = dataUrl;
             renderKeepingEdits();
             say("Photo ready. Save to apply it.");
         } catch (error) {
@@ -3725,6 +3840,7 @@ if (trackingApp) {
         // the server's response replaces the guess, and any failure
         // restores the exact previous card.
         const snapshot = { ...request };
+        const daysValue = body.duration_days;
         try {
             const updated = await optimisticUpdate(
                 function () {
@@ -3742,8 +3858,16 @@ if (trackingApp) {
                     });
                 },
                 function () {
+                    // Delete BEFORE render, or the rolled-back card
+                    // renders with permanently disabled buttons.
+                    pendingIds.delete(id);
                     Object.assign(request, snapshot);
                     render();
+                    if (daysValue) {
+                        const input = listEl.querySelector(
+                            '[data-days-for="' + id + '"]');
+                        if (input) { input.value = daysValue; }
+                    }
                 }
             );
             pendingIds.delete(id);
@@ -3756,6 +3880,8 @@ if (trackingApp) {
             }
             notify(doneText[action], "success");
         } catch (error) {
+            // Rollback already re-rendered with buttons enabled and
+            // the days input restored; rendering again would wipe it.
             pendingIds.delete(id);
             notify(error.message, "error");
         }

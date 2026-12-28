@@ -1,5 +1,5 @@
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import VerifyMismatchError, InvalidHashError
 import os
 from datetime import datetime, timedelta, timezone
 import jwt
@@ -7,13 +7,18 @@ from dotenv import load_dotenv
 
 ph = PasswordHasher()
 
+# A real Argon2 hash of a random-looking string, verified against when
+# a login email does not exist so response timing does not reveal
+# which emails are registered. Not a credential; matches nothing.
+DUMMY_HASH = ph.hash("sharekart-dummy-password-for-timing")
+
 def hash_password(password: str) -> str:
     return ph.hash(password)
 
 def verify_password(password: str, hashed: str) -> bool:
     try:
         return ph.verify(hashed, password)
-    except VerifyMismatchError:
+    except (VerifyMismatchError, InvalidHashError):
         return False
 load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")

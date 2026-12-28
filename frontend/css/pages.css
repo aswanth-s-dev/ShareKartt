@@ -743,6 +743,8 @@ button.post-button {
     .tabs {
         flex-wrap: nowrap;
         gap: 4px;
+        overflow-x: auto;   /* narrow phones: scroll tabs, not the page */
+        scrollbar-width: none;
     }
 
     .tab {

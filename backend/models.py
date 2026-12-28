@@ -9,6 +9,10 @@ class User(Base):
     name = Column(String(100), nullable=False)
     email = Column(String(255), unique=True, index=True, nullable=False)
     password_hash = Column(String(255), nullable=False)
+    # Google's stable subject id, set on first Google sign-in. Matching
+    # on this (not just email) stops a reassigned email inheriting an
+    # account, and marks that the password was invalidated at link time.
+    google_sub = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 

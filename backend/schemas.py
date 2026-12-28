@@ -1,9 +1,18 @@
-from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
+from decimal import Decimal
 from typing import Literal, Optional
 from datetime import datetime
 
 class UserCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def name_not_blank(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Name cannot be empty")
+        return value
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 
@@ -19,7 +28,7 @@ class UserOut(BaseModel):
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=1, max_length=128)
 
 class GoogleAuthRequest(BaseModel):
     # The ID token ("credential") Google Identity Services hands the
@@ -46,9 +55,17 @@ class Token(BaseModel):
 
 class PostCreate(BaseModel):
     title: str = Field(min_length=3, max_length=150)
+
+    @field_validator("title")
+    @classmethod
+    def title_not_blank(cls, value):
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("Title must be at least 3 characters")
+        return value
     description: Optional[str] = Field(default=None, max_length=2000)
     terms: Literal["lend", "rent", "giveaway"]
-    price: Optional[float] = Field(default=None, ge=0)
+    price: Optional[Decimal] = Field(default=None, gt=0, le=Decimal('99999999.99'), decimal_places=2)
     # Optional item photo, resized in the browser to two JPEG data
     # URLs: image_thumb (~400px, shown on cards) and image (~900px,
     # fetched only when the detail sheet opens). Both or neither;
@@ -85,6 +102,14 @@ class PostImageOut(BaseModel):
 
 class CommunityCreate(BaseModel):
     name: str = Field(min_length=3, max_length=150)
+
+    @field_validator("name")
+    @classmethod
+    def name_not_blank(cls, value):
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("Name must be at least 3 characters")
+        return value
     kind: Literal["college", "hostel", "department", "club", "neighborhood"]
     description: Optional[str] = Field(default=None, max_length=1000)
     join_mode: Literal["open", "approval"] = "open"
@@ -102,10 +127,18 @@ class CommunityOut(BaseModel):
 
 class CommunityPostCreate(BaseModel):
     title: str = Field(min_length=3, max_length=150)
+
+    @field_validator("title")
+    @classmethod
+    def title_not_blank(cls, value):
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("Title must be at least 3 characters")
+        return value
     description: Optional[str] = Field(default=None, max_length=2000)
     kind: Literal["offer", "request"]
     terms: Optional[Literal["lend", "rent", "giveaway"]] = None
-    price: Optional[float] = Field(default=None, ge=0)
+    price: Optional[Decimal] = Field(default=None, gt=0, le=Decimal('99999999.99'), decimal_places=2)
     image: Optional[str] = Field(default=None, max_length=600000)
     image_thumb: Optional[str] = Field(default=None, max_length=150000)
 
