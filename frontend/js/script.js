@@ -2382,7 +2382,8 @@ if (communityApp) {
     const communityPhoto = { image: null, image_thumb: null };
     function clearCommunityPhoto() {
         communityPhoto._gen = (communityPhoto._gen || 0) + 1;
-        clearCommunityPhoto();
+        communityPhoto.image = null;
+        communityPhoto.image_thumb = null;
         communityPhoto.processing = false;
     }
     let searchTimer = null;
