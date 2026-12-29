@@ -1051,22 +1051,89 @@ a.mini-btn {
    NEARBY MAP
 ========================= */
 
-.feed-sort {
+/* Feed toolbar: sort choice + map link on one clean line */
+.feed-toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+    gap: 8px 12px;
     margin: 0 0 14px;
 }
 
-.feed-sort .mini-btn {
+.sort-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.sort-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--secondary);
+}
+
+.segmented {
+    display: inline-flex;
+    padding: 3px;
+    background: var(--background);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+}
+
+.segment {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 36px;
+    padding: 6px 14px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--secondary);
+    cursor: pointer;
+}
+
+.segment svg { width: 15px; height: 15px; }
+
+.segment.active {
+    background: var(--surface);
+    color: var(--primary);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+}
+
+.segment:focus-visible,
+.map-link:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.map-link {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--primary);
     text-decoration: none;
 }
 
-.feed-sort .mini-btn svg { width: 16px; height: 16px; }
+.map-link:hover { background: var(--background); }
+.map-link svg { width: 16px; height: 16px; }
+
+.sort-status { margin: -6px 0 12px; }
+
+@media (max-width: 480px) {
+    .feed-toolbar { gap: 6px 8px; }
+    .segment { padding: 6px 11px; font-size: 13px; }
+    .map-link { padding: 6px 6px; font-size: 13px; }
+}
 
 .distance-badge {
     font-weight: 600;
@@ -1089,6 +1156,32 @@ a.mini-btn {
 }
 
 .location-card .mini-btn { text-decoration: none; }
+
+/* Set-password form inside the profile card */
+#passwordForm { max-width: 420px; }
+#passwordForm label {
+    display: block;
+    margin: 14px 0 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+#passwordForm input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 16px;   /* 16px stops iOS zooming on focus */
+    color: var(--text);
+    outline: none;
+}
+#passwordForm input:focus {
+    border-color: var(--focus);
+    box-shadow: 0 0 0 3px rgba(100, 116, 139, 0.12);
+}
 
 .nearby-controls {
     display: flex;

@@ -1715,6 +1715,19 @@ if (loginForm) {
                     ? data.detail
                     : "Please check your details and try again.");
             showMessage(message, text, "error");
+            if (/Google sign-in/.test(text)) {
+                // This account has no usable password (Google-linked):
+                // point at the way in instead of leaving a dead end.
+                const googleBox = document.getElementById("googleSignIn");
+                if (googleBox && !googleBox.hidden) {
+                    googleBox.classList.add("google-highlight");
+                    googleBox.scrollIntoView({
+                        behavior: "smooth", block: "center" });
+                    setTimeout(function () {
+                        googleBox.classList.remove("google-highlight");
+                    }, 4000);
+                }
+            }
         } catch (error) {
             showMessage(message, error.name === "AbortError"
                 ? "The server is taking too long to respond. It may be waking up - please try again in a moment."
@@ -1877,16 +1890,27 @@ if (feed) {
 
     /* ----- the "new post" form and the message line (built here, no HTML edits needed) ----- */
 
+    // Sort control, integrated with the feed header controls:
+    // a segmented Newest | Nearest choice (Nearby lives in the
+    // sort, not in a separate row below), with the map as a
+    // quiet secondary link on the same line.
     feed.insertAdjacentHTML(
         "beforebegin",
-        '<div class="feed-sort">' +
-            '<button type="button" class="mini-btn" id="nearestToggle" ' +
-                'aria-pressed="false"><i data-lucide="map-pin"></i>' +
-                '<span>Nearest first</span></button>' +
-            '<a class="mini-btn" href="nearby.html">' +
+        '<div class="feed-toolbar">' +
+            '<div class="sort-control" role="group" aria-label="Sort items">' +
+                '<span class="sort-label" id="sortLabel">Sort</span>' +
+                '<div class="segmented" role="group" aria-labelledby="sortLabel">' +
+                    '<button type="button" class="segment active" id="sortNewest" ' +
+                        'aria-pressed="true">Newest</button>' +
+                    '<button type="button" class="segment" id="sortNearest" ' +
+                        'aria-pressed="false">' +
+                        '<i data-lucide="map-pin"></i><span>Nearest</span></button>' +
+                '</div>' +
+            '</div>' +
+            '<a class="map-link" href="nearby.html">' +
                 '<i data-lucide="map"></i><span>Open map</span></a>' +
-            '<span class="note" id="nearestStatus"></span>' +
-        '</div>');
+        '</div>' +
+        '<p class="note sort-status" id="nearestStatus" role="status" hidden></p>');
 
     feed.insertAdjacentHTML(
         "beforebegin",
@@ -2165,47 +2189,96 @@ if (feed) {
         return posts.find(function (p) { return p.id === id; });
     });
 
-    // "Nearest first": use the saved coarse point if sharing is
-    // on, otherwise ask the browser (this tap is the permission
-    // moment). Nothing is stored by sorting alone.
-    const nearestToggle = document.getElementById("nearestToggle");
+    // Sort: Newest | Nearest. "Nearest" uses the saved coarse
+    // point if sharing is on, otherwise asks the browser (this
+    // tap is the permission moment). Nothing is stored by
+    // sorting alone; only the sort choice is remembered.
+    const sortNewestBtn = document.getElementById("sortNewest");
+    const sortNearestBtn = document.getElementById("sortNearest");
     const nearestStatus = document.getElementById("nearestStatus");
-    nearestToggle.addEventListener("click", async function () {
-        if (nearestFirst) {
-            nearestFirst = false;
-            nearestToggle.classList.remove("primary");
-            nearestToggle.setAttribute("aria-pressed", "false");
-            nearestStatus.textContent = "";
-            refreshFeed();
-            return;
-        }
-        const restore = setBusy(nearestToggle, "Locating\u2026");
+
+    function paintSort() {
+        sortNewestBtn.classList.toggle("active", !nearestFirst);
+        sortNewestBtn.setAttribute("aria-pressed", String(!nearestFirst));
+        sortNearestBtn.classList.toggle("active", nearestFirst);
+        sortNearestBtn.setAttribute("aria-pressed", String(nearestFirst));
+    }
+
+    function rememberSort() {
         try {
-            if (!myPoint) {
-                const saved = await api("/me/location").catch(function () {
-                    return null;
-                });
-                if (saved && saved.share_location) {
-                    myPoint = { lat: saved.approx_lat, lng: saved.approx_lng };
-                }
-            }
+            localStorage.setItem("sharekart_feed_sort",
+                                 nearestFirst ? "nearest" : "newest");
+        } catch (error) { /* private mode: choice lasts the visit */ }
+    }
+
+    function setSortStatus(html) {
+        nearestStatus.innerHTML = html || "";
+        nearestStatus.hidden = !html;
+    }
+
+    async function savedPoint() {
+        const saved = await api("/me/location").catch(function () {
+            return null;
+        });
+        return (saved && saved.share_location)
+            ? { lat: saved.approx_lat, lng: saved.approx_lng }
+            : null;
+    }
+
+    sortNewestBtn.addEventListener("click", function () {
+        if (!nearestFirst) { return; }
+        nearestFirst = false;
+        paintSort();
+        rememberSort();
+        setSortStatus("");
+        refreshFeed();
+    });
+
+    sortNearestBtn.addEventListener("click", async function () {
+        if (nearestFirst) { return; }
+        const restore = setBusy(sortNearestBtn, "Locating\u2026");
+        try {
+            if (!myPoint) { myPoint = await savedPoint(); }
             if (!myPoint) { myPoint = await browserLocation(); }
             nearestFirst = true;
-            nearestToggle.classList.add("primary");
-            nearestToggle.setAttribute("aria-pressed", "true");
-            nearestStatus.textContent =
+            paintSort();
+            rememberSort();
+            setSortStatus(
                 "Sorted by approximate distance. Owners who do not " +
-                "share their area appear last.";
+                "share their area appear last.");
             refreshFeed();
         } catch (error) {
             toast(error.message, "error");
-            nearestStatus.innerHTML =
+            setSortStatus(
                 'No location yet. <a href="nearby.html">Pick your area ' +
-                'on the map</a> instead.';
+                'on the map</a> instead.');
         } finally {
             restore();
+            paintSort();
         }
     });
+
+    // Restore last visit's sort choice. Nearest is only restored
+    // from a saved sharing point -- never prompt for location on
+    // page load; without a saved point the feed stays Newest and
+    // one tap on Nearest asks.
+    let wantedNearest = false;
+    try {
+        wantedNearest =
+            localStorage.getItem("sharekart_feed_sort") === "nearest";
+    } catch (error) { /* ignore */ }
+    const sortReady = wantedNearest
+        ? savedPoint().then(function (point) {
+              if (point) {
+                  myPoint = point;
+                  nearestFirst = true;
+                  paintSort();
+                  setSortStatus(
+                      "Sorted by approximate distance. Owners who do " +
+                      "not share their area appear last.");
+              }
+          })
+        : Promise.resolve();
 
     filterButtons.forEach(function (button) {
         button.addEventListener("click", function () {
@@ -2268,7 +2341,7 @@ if (feed) {
                 '</div>' +
             '</article>'
         ).join("");
-    refreshFeed();
+    sortReady.then(refreshFeed);
 }
 
 
@@ -3828,6 +3901,42 @@ if (profileApp) {
         );
     }
 
+
+    // Set/change password, own profile only. Google accounts start
+    // with no usable password; this is the path back to manual
+    // email/password sign-in.
+    function passwordCardHtml(p) {
+        if (!p.is_me) { return ""; }
+        return (
+            '<section class="location-card">' +
+                '<h2 class="section-title">Password sign-in</h2>' +
+                '<p class="note">' + (p.uses_google
+                    ? 'Your account uses Google sign-in, so email and ' +
+                      'password sign-in does not work yet. Set a ' +
+                      'password here and you can use either way.'
+                    : 'Set a new password for email and password ' +
+                      'sign-in.') +
+                '</p>' +
+                '<form id="passwordForm" novalidate>' +
+                    '<label for="newPassword">New password</label>' +
+                    '<input id="newPassword" type="password" ' +
+                        'maxlength="128" autocomplete="new-password" ' +
+                        'placeholder="At least 8 characters">' +
+                    '<label for="confirmNewPassword">Confirm password</label>' +
+                    '<input id="confirmNewPassword" type="password" ' +
+                        'maxlength="128" autocomplete="new-password" ' +
+                        'placeholder="Type it again">' +
+                    '<p class="form-message" id="passwordFormMessage" ' +
+                        'aria-live="polite"></p>' +
+                    '<div class="form-actions">' +
+                        '<button type="submit" class="mini-btn primary">' +
+                            'Set password</button>' +
+                    '</div>' +
+                '</form>' +
+            '</section>'
+        );
+    }
+
     function postCard(post) {
 
         const info = typeInfo[post.terms] || typeInfo.lend;
@@ -3891,6 +4000,8 @@ if (profileApp) {
             statsHtml(p) +
 
             locationCardHtml(p) +
+
+            passwordCardHtml(p) +
 
             '<h2 class="section-title">' + (p.is_me ? 'Your public items' : 'Shared by ' + escapeHtml(firstName)) + '</h2>' +
 
@@ -4119,9 +4230,49 @@ if (profileApp) {
         }
     });
 
+    async function savePassword(form) {
+        const message = document.getElementById("passwordFormMessage");
+        const password = document.getElementById("newPassword").value;
+        const confirm =
+            document.getElementById("confirmNewPassword").value;
+        if (password.length < 8) {
+            markInvalid(document.getElementById("newPassword"), message,
+                "Password must be at least 8 characters (currently " +
+                password.length + ").");
+            return;
+        }
+        if (password !== confirm) {
+            markInvalid(document.getElementById("confirmNewPassword"),
+                        message, "Passwords do not match.");
+            return;
+        }
+        const restore = setBusy(
+            form.querySelector("button[type=submit]"), "Setting\u2026");
+        try {
+            const saved = await api("/me/password", {
+                method: "POST",
+                body: JSON.stringify({
+                    password: password,
+                    confirm_password: confirm
+                })
+            });
+            form.reset();
+            showMessage(message,
+                (saved && saved.detail) ||
+                "Password set. You can now sign in with your " +
+                "email and password.", "success");
+            toast("Password set. Manual sign-in is on.", "success");
+        } catch (error) {
+            showMessage(message, error.message, "error");
+        } finally {
+            restore();
+        }
+    }
+
     profileApp.addEventListener("submit", function (event) {
         event.preventDefault();
         if (event.target.id === "profileForm") { saveProfile(event.target); }
+        if (event.target.id === "passwordForm") { savePassword(event.target); }
     });
 
     // Opening another profile from a link only changes the part after the #

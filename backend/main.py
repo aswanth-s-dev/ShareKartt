@@ -667,6 +667,20 @@ def login(data: schemas.LoginRequest, request: Request,
         security.verify_password(data.password, security.DUMMY_HASH)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not security.verify_password(data.password, user.password_hash):
+        if user.google_sub:
+            # Google-created accounts have no usable password, and
+            # first Google linking invalidates any pre-existing one
+            # (registration does not verify email, so that password
+            # may belong to a squatter). A generic "invalid" here
+            # left the real owner thinking manual login was broken.
+            # The verify above already ran, so timing matches the
+            # wrong-password path; the trade-off is that this
+            # confirms the email has a Google-linked account.
+            raise HTTPException(
+                status_code=401,
+                detail="This account uses Google sign-in. Continue "
+                       "with Google below, or sign in with Google "
+                       "and set a password in your profile.")
         raise HTTPException(status_code=401, detail="Invalid email or password")
     # Transparent hash upgrade: hashes made with the old, slower
     # Argon2 parameters are re-made with the current ones now that
@@ -1338,6 +1352,53 @@ def me(current_user: models.User = Depends(get_current_user),
         "email": current_user.email,
         "avatar": avatar_for(db, current_user.id),
     }
+
+
+# Setting a password is a credential change: cap it per user
+# (in-memory, like the other limiters; resets on restart).
+_password_sets = defaultdict(deque)
+_password_set_lock = threading.Lock()
+PASSWORD_SET_LIMIT = 10         # per minute per user
+
+
+def check_password_set_rate(user_id):
+    now = time.monotonic()
+    with _password_set_lock:
+        stamps = _password_sets[user_id]
+        while stamps and stamps[0] <= now - 60:
+            stamps.popleft()
+        if len(stamps) >= PASSWORD_SET_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many attempts. Try again in a minute.")
+        stamps.append(now)
+        if len(_password_sets) > 10000:   # bound memory
+            for uid in [u for u, d in _password_sets.items() if not d]:
+                del _password_sets[uid]
+
+
+@app.post("/me/password")
+def set_password(data: schemas.PasswordSet,
+                 db: Session = Depends(get_db),
+                 current_user: models.User = Depends(get_current_user)):
+    """Set/change your password while signed in.
+
+    Google-created accounts start with no usable password and
+    first Google linking invalidates any pre-existing one, so
+    this is the path back to manual email/password sign-in:
+    sign in with Google, set a password here, then either works.
+    The current session (cookie or Bearer, CSRF-checked by
+    get_current_user) is the proof of identity -- there is no
+    email reset flow to lean on instead.
+    """
+    check_password_set_rate(current_user.id)
+    if data.password != data.confirm_password:
+        raise HTTPException(status_code=422,
+                            detail="Passwords do not match")
+    current_user.password_hash = security.hash_password(data.password)
+    db.commit()
+    return {"detail": "Password set. You can now sign in with "
+                      "your email and password."}
 
 def community_to_dict(c, member_count, my_status, my_role):
     return {
@@ -2193,6 +2254,7 @@ def profile_to_dict(user, viewer, db):
         "member_since": user.created_at,
         "is_me": is_me,
         "email": user.email if is_me else None,
+        "uses_google": bool(is_me and user.google_sub),
         "posts_count": posts_count,
         "lent_count": lent_count,
         "borrowed_count": borrowed_count,

@@ -234,10 +234,14 @@ before trusting the verified email. A verified email matching an
 existing account signs into that account; on that first link the old
 password is invalidated and Google's subject id (`google_sub`) is
 recorded, because registration does not verify email and the password
-may belong to someone who pre-registered the address. From then on
-Google sign-in is the way into that account. A new email creates an
-account with no usable password and the Google profile picture as
-its avatar.
+may belong to someone who pre-registered the address. A new email
+creates an account with no usable password and the Google profile
+picture as its avatar. Manual login on such an account says so
+("This account uses Google sign-in…") instead of a generic
+"invalid password", and the owner can restore email/password
+sign-in any time: sign in with Google, then set a password in
+Profile → Password sign-in (`POST /me/password`, session-authenticated,
+rate-limited). After that, either sign-in method works.
 
 ## Tests
 
@@ -325,7 +329,7 @@ token; cookie-authenticated mutations also need the
 | Requests    | `POST /posts/{id}/requests`, `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel", "duration_days": 7}` |
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
 | Chat        | `GET/POST /requests/{id}/messages`, `GET/POST /offers/{id}/messages` |
-| Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `PUT /me/avatar`, `GET /users/{id}/posts` |
+| Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `PUT /me/avatar`, `POST /me/password`, `GET /users/{id}/posts` |
 | Nearby      | `GET/PUT /me/location`, `GET /nearby?lat=&lng=&radius_km=`, `GET /posts?sort=nearest&lat=&lng=` |
 
 Full interactive documentation is at `/docs` on the running API.

@@ -940,6 +940,21 @@ body.modal-open { overflow: hidden; }
     justify-content: center;
     min-height: 44px;
 }
+/* Pulsed when password sign-in fails on a Google-linked account,
+   so the working way in is obvious. */
+#googleSignIn.google-highlight #googleButton {
+    outline: 2px solid var(--primary);
+    outline-offset: 4px;
+    border-radius: 999px;
+}
+@media (prefers-reduced-motion: no-preference) {
+    #googleSignIn.google-highlight #googleButton {
+        animation: google-pulse 1s ease-in-out 3;
+    }
+    @keyframes google-pulse {
+        50% { outline-offset: 8px; }
+    }
+}
 
 /* Photo picker inside Edit profile */
 .photo-edit {

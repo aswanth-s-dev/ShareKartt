@@ -46,6 +46,13 @@ class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
 
+class PasswordSet(BaseModel):
+    # Set (or change) the password on your own signed-in account.
+    # This is how a Google-created/linked account -- which has no
+    # usable password -- gains manual email/password sign-in.
+    password: str = Field(min_length=8, max_length=128)
+    confirm_password: str = Field(min_length=8, max_length=128)
+
 class GoogleAuthRequest(BaseModel):
     # The ID token ("credential") Google Identity Services hands the
     # browser after the user picks an account. The server verifies it
@@ -268,6 +275,10 @@ class ProfileOut(BaseModel):
     member_since: datetime
     is_me: bool
     email: Optional[str] = None      # only filled in on your own profile
+    # True only on your own profile when the account is linked to
+    # Google, so the UI can explain password sign-in / offer to
+    # set a password. Never revealed about other users.
+    uses_google: bool = False
     posts_count: int
     lent_count: int
     borrowed_count: int
