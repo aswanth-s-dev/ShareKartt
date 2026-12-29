@@ -30,89 +30,87 @@ import schemas
 import security
 from database import engine, Base, get_db
 
-Base.metadata.create_all(bind=engine)
-
-
-def ensure_columns(table, columns):
-    """Add missing columns to an existing table, in place.
-
-    create_all() above creates tables that do not exist yet, but it never
-    changes a table that already exists. The live Neon database predates
-    several features, so its tables are missing newer columns. This tiny
-    migration adds them in place (existing rows keep their data; the new
-    columns start as NULL).
-
-    "ADD COLUMN IF NOT EXISTS" makes it safe to run on every startup:
-    once the columns exist, each statement does nothing. On SQLite (local
-    dev and tests) create_all already made the full table, so we skip it.
-
-    A bigger project would use Alembic for versioned migrations; this is
-    the smallest honest version of the same idea. Table/column names here
-    are fixed strings from this file, never user input.
-    """
-    if engine.dialect.name != "postgresql":
-        return
-    with engine.begin() as conn:
-        for name, sql_type in columns.items():
-            conn.execute(text(
-                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {sql_type}"
-            ))
-
-
-def ensure_tracking_columns():
-    ensure_columns("borrow_requests", {
+# Columns added after the live database was first created, with the
+# SQL type to add them as. create_all() creates missing tables but
+# never alters existing ones, so these are added in place at startup
+# when missing (existing rows keep their data; new columns start
+# NULL). A bigger project would use Alembic for versioned
+# migrations; this is the smallest honest version of the same idea.
+# Table/column names here are fixed strings from this file, never
+# user input.
+_ADDED_COLUMNS = {
+    "borrow_requests": {
         "approved_at": "TIMESTAMPTZ",
         "handed_over_at": "TIMESTAMPTZ",
         "due_at": "TIMESTAMPTZ",
         "returned_at": "TIMESTAMPTZ",
         "completed_at": "TIMESTAMPTZ",
         "duration_days": "INTEGER",
-        "total_price": "NUMERIC(10, 2)",
-    })
-
-
-def ensure_post_image_columns():
-    ensure_columns("posts", {
+        "total_price": "NUMERIC(12, 2)",
+    },
+    "posts": {
         "image": "TEXT",
         "image_thumb": "TEXT",
-    })
-
-
-def ensure_user_google_columns():
-    ensure_columns("users", {
+    },
+    "users": {
         "google_sub": "VARCHAR(255)",
-    })
+    },
+}
 
 
-def ensure_total_price_precision():
-    """Widen borrow_requests.total_price to NUMERIC(12, 2) once.
+def ensure_schema():
+    """Create missing tables/columns, in as few round-trips as possible.
 
-    It started as NUMERIC(10, 2), but a rental total is price x days:
-    the maximum price (99,999,999.99) over even 2 days overflows 10
-    digits, so approving such a rental 500'd on Postgres (SQLite,
-    used in tests, ignores precision and hid this). Checked via
-    information_schema so the ALTER runs only when actually needed,
-    not on every startup.
+    This runs on every boot, and boot time is user-visible: the free
+    Render service sleeps when idle, so the first visitor waits for
+    startup before their request is even looked at. The database is
+    in a different region from the API, so each statement here costs
+    a cross-region round-trip. The old version ran create_all()
+    (an existence check per table) plus four separate migration
+    transactions issuing ~10 ALTER TABLE ... IF NOT EXISTS -- all to
+    discover, on every single boot, that nothing needed changing.
+
+    Now: one information_schema query lists every existing column.
+    Only if a whole table is missing (fresh database) do we fall
+    back to create_all(); only columns actually absent get an
+    ALTER; and total_price is widened only if it is still narrow
+    (it started as NUMERIC(10, 2), but a rental total is price x
+    days and overflows 10 digits -- NUMERIC(12, 2) is the fix).
+    On SQLite (local dev and tests) create_all already makes the
+    full current schema, so there is nothing to migrate.
     """
     if engine.dialect.name != "postgresql":
+        Base.metadata.create_all(bind=engine)
         return
     with engine.begin() as conn:
-        precision = conn.execute(text(
-            "SELECT numeric_precision FROM information_schema.columns "
-            "WHERE table_name = 'borrow_requests' "
-            "AND column_name = 'total_price'"
-        )).scalar()
-        if precision is not None and precision < 12:
-            conn.execute(text(
-                "ALTER TABLE borrow_requests "
-                "ALTER COLUMN total_price TYPE NUMERIC(12, 2)"
-            ))
+        rows = conn.execute(text(
+            "SELECT table_name, column_name, numeric_precision "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema()"
+        )).all()
+        existing = {(table, column) for table, column, _ in rows}
+        existing_tables = {table for table, _, _ in rows}
+        if not set(Base.metadata.tables) <= existing_tables:
+            # Fresh/partial database: let SQLAlchemy build what is
+            # missing (it skips tables that already exist).
+            Base.metadata.create_all(bind=conn)
+            return
+        for table, columns in _ADDED_COLUMNS.items():
+            for name, sql_type in columns.items():
+                if (table, name) not in existing:
+                    conn.execute(text(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"
+                    ))
+        for table, column, precision in rows:
+            if (table, column) == ("borrow_requests", "total_price") \
+                    and precision is not None and precision < 12:
+                conn.execute(text(
+                    "ALTER TABLE borrow_requests "
+                    "ALTER COLUMN total_price TYPE NUMERIC(12, 2)"
+                ))
 
 
-ensure_tracking_columns()
-ensure_post_image_columns()
-ensure_user_google_columns()
-ensure_total_price_precision()
+ensure_schema()
 
 # Google sign-in is optional: it stays dormant (button hidden, endpoint
 # returns 503) until GOOGLE_CLIENT_ID is set in the environment. The
@@ -663,6 +661,16 @@ def login(data: schemas.LoginRequest, request: Request,
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not security.verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    # Transparent hash upgrade: hashes made with the old, slower
+    # Argon2 parameters are re-made with the current ones now that
+    # the plaintext is at hand. Best-effort -- a failed upgrade must
+    # never fail a correct sign-in; it simply retries next login.
+    if security.needs_rehash(user.password_hash):
+        try:
+            user.password_hash = security.hash_password(data.password)
+            db.commit()
+        except Exception:
+            db.rollback()
     # Cookie for the browser, token in the body for Bearer clients.
     token = set_session_cookie(response, request, user.id)
     return {"access_token": token, "token_type": "bearer"}

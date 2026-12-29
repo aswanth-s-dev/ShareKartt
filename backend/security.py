@@ -5,7 +5,15 @@ from datetime import datetime, timedelta, timezone
 import jwt
 from dotenv import load_dotenv
 
-ph = PasswordHasher()
+# OWASP-recommended Argon2id parameters (19 MiB, t=2, p=1). The
+# library defaults (64 MiB, t=3, p=4) cost several seconds per verify
+# on Render's throttled free-tier CPU and made every sign-in feel
+# broken; these are the parameters OWASP lists as equivalent
+# protection for interactive logins. Existing hashes made with the
+# old parameters still verify (the parameters travel inside the
+# hash string) and are transparently upgraded on next login -- see
+# needs_rehash() and the login endpoint.
+ph = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
 
 # A real Argon2 hash of a random-looking string, verified against when
 # a login email does not exist so response timing does not reveal
@@ -19,6 +27,15 @@ def verify_password(password: str, hashed: str) -> bool:
     try:
         return ph.verify(hashed, password)
     except (VerifyMismatchError, InvalidHashError):
+        return False
+
+def needs_rehash(hashed: str) -> bool:
+    """True when a stored hash uses older/weaker parameters than the
+    current ones, so login can upgrade it after a successful verify
+    (the only moment the plaintext password is available)."""
+    try:
+        return ph.check_needs_rehash(hashed)
+    except InvalidHashError:
         return False
 load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")

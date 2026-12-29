@@ -45,10 +45,11 @@ def test_healthz(client):
 
 
 def test_tracking_migration_is_safe_to_rerun(client):
-    # On SQLite this is a no-op; on PostgreSQL it is ADD COLUMN IF NOT
-    # EXISTS. Either way, calling it again must never raise.
-    main.ensure_tracking_columns()
-    main.ensure_tracking_columns()
+    # On SQLite this is create_all; on PostgreSQL it checks
+    # information_schema and only ALTERs what is missing. Either
+    # way, calling it again must never raise.
+    main.ensure_schema()
+    main.ensure_schema()
 
 
 # ---------------------------------------------------------------- lend

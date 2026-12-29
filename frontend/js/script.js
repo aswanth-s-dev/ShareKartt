@@ -326,6 +326,13 @@ async function establishSession(token, messageEl) {
 // cookie gets its own chance. Resolves true when signed in.
 async function probeSession() {
     const hadToken = Boolean(fallbackToken());
+    // No signed-in flag and no fallback token: this browser has no
+    // session to resume, so do not spend a database round-trip (and
+    // queue behind the wake-up) finding that out. The only case
+    // this gives up is a live cookie whose local flag was cleared;
+    // that user simply signs in manually.
+    if (!hadToken && !isSignedIn()) { return false; }
+    await wakeServer();
     try {
         const response = await fetchWithTimeout(API_URL + "/me", {
             credentials: "include",
@@ -677,8 +684,7 @@ function setupGoogleSignIn(messageEl) {
     const buttonHost = document.getElementById("googleButton");
     if (!box || !buttonHost) { return; }
 
-    fetchWithTimeout(API_URL + "/auth/config")
-        .then(function (response) { return response.ok ? response.json() : null; })
+    wakeServer()
         .then(function (config) {
             if (!config || !config.google_client_id) { return; }
 
@@ -713,13 +719,8 @@ function setupGoogleSignIn(messageEl) {
 async function handleGoogleCredential(credential, messageEl) {
     authAttemptStarted = true;   // stop the login probe hijacking this
     try {
-        const response = await fetchWithTimeout(API_URL + "/auth/google", {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json",
-                       "X-ShareKart-Client": "web" },
-            body: JSON.stringify({ credential: credential })
-        });
+        const response = await authPost("/auth/google",
+            { credential: credential }, true);
         const data = await response.json().catch(function () { return null; });
         if (response.ok && data && data.access_token) {
             // Cookie if the browser kept it, Bearer fallback if not.
@@ -1320,9 +1321,9 @@ function clearSignedIn() {
 // request finishes in well under a second once it is awake.
 const API_TIMEOUT_MS = 60000;
 
-async function fetchWithTimeout(url, options = {}) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
     const controller = new AbortController();
-    const timer = setTimeout(function () { controller.abort(); }, API_TIMEOUT_MS);
+    const timer = setTimeout(function () { controller.abort(); }, timeoutMs);
     // Only slow requests show the waking banner; fast ones stay quiet.
     let slow = false;
     const slowTimer = setTimeout(function () {
@@ -1335,6 +1336,59 @@ async function fetchWithTimeout(url, options = {}) {
         clearTimeout(timer);
         clearTimeout(slowTimer);
         if (slow) { slowRequestFinished(); }
+    }
+}
+
+// One shared "wake the server" request for the auth pages. The free
+// backend sleeps when idle and a cold start can take most of a
+// minute; previously the login page fired /auth/config and a /me
+// probe concurrently, and if the user submitted during wake-up the
+// login POST queued behind them, burned its whole 60s timeout
+// mid-cold-start, and failed -- then a manual retry stacked a
+// second password check on the same throttled CPU. Now the first
+// caller starts one wake-up request (which doubles as the Google
+// config fetch), everyone else awaits the same promise, and the
+// actual sign-in POST only starts once the server is answering, so
+// it gets a fresh timeout of its own. The wake request itself gets
+// 120s: it is the one expected to absorb the cold start.
+let serverWakePromise = null;
+let serverAwake = false;
+function wakeServer() {
+    if (!serverWakePromise) {
+        serverWakePromise = fetchWithTimeout(API_URL + "/auth/config", {}, 120000)
+            .then(function (response) {
+                return response.ok ? response.json().catch(function () { return null; }) : null;
+            })
+            .catch(function () { return null; })
+            .then(function (config) {
+                serverAwake = true;
+                return config;
+            });
+    }
+    return serverWakePromise;
+}
+
+// POST to an auth endpoint, waiting for wake-up first. Login and
+// Google sign-in are safe to retry once on a timeout/network error
+// (repeating them changes nothing if the first attempt secretly
+// succeeded), so do that instead of making the user retry by hand.
+// Register passes retry=false: a lost response there could mean the
+// account WAS created, and a blind retry would report a confusing
+// "email already registered".
+async function authPost(path, body, retry) {
+    await wakeServer();
+    const options = {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json",
+                   "X-ShareKart-Client": "web" },
+        body: JSON.stringify(body)
+    };
+    try {
+        return await fetchWithTimeout(API_URL + path, options);
+    } catch (error) {
+        if (!retry) { throw error; }
+        return fetchWithTimeout(API_URL + path, options);
     }
 }
 
@@ -1525,6 +1579,7 @@ if (loginForm) {
 
     const message = document.getElementById("formMessage");
 
+    wakeServer();   // start absorbing any cold start immediately
     setupGoogleSignIn(message);
 
     // A still-valid session cookie means no form needed. (Also
@@ -1577,15 +1632,23 @@ if (loginForm) {
             return;
         }
 
-        const restore = setBusy(loginForm.querySelector("button[type=submit]"), "Signing in\u2026");
-        try {
-            const response = await fetchWithTimeout(API_URL + "/auth/login", {
-                method: "POST",
-                credentials: "include",
-                headers: { "Content-Type": "application/json",
-                           "X-ShareKart-Client": "web" },
-                body: JSON.stringify({ email: email, password: password })
+        const submitButton = loginForm.querySelector("button[type=submit]");
+        const restore = setBusy(submitButton,
+            serverAwake ? "Signing in\u2026" : "Waking server\u2026");
+        if (!serverAwake) {
+            // Swap the label once the server answers and the real
+            // request starts, so the button tells the truth.
+            wakeServer().then(function () {
+                if (submitButton.dataset.busy) {
+                    submitButton.innerHTML =
+                        '<span class="spinner" aria-hidden="true"></span>' +
+                        "Signing in\u2026";
+                }
             });
+        }
+        try {
+            const response = await authPost("/auth/login",
+                { email: email, password: password }, true);
 
             const data = await response.json().catch(function () { return null; });
 
@@ -1622,6 +1685,7 @@ if (registerForm) {
 
     const message = document.getElementById("formMessage");
 
+    wakeServer();   // start absorbing any cold start immediately
     setupGoogleSignIn(message);
 
     // Already signed in? Registering would silently replace the
@@ -1670,15 +1734,23 @@ if (registerForm) {
             return;
         }
 
-        const restore = setBusy(registerForm.querySelector("button[type=submit]"), "Creating account\u2026");
-        try {
-            const response = await fetchWithTimeout(API_URL + "/auth/register", {
-                method: "POST",
-                credentials: "include",
-                headers: { "Content-Type": "application/json",
-                           "X-ShareKart-Client": "web" },
-                body: JSON.stringify({ name: name, email: email, password: password })
+        const submitButton = registerForm.querySelector("button[type=submit]");
+        const restore = setBusy(submitButton,
+            serverAwake ? "Creating account\u2026" : "Waking server\u2026");
+        if (!serverAwake) {
+            // Swap the label once the server answers and the real
+            // request starts, so the button tells the truth.
+            wakeServer().then(function () {
+                if (submitButton.dataset.busy) {
+                    submitButton.innerHTML =
+                        '<span class="spinner" aria-hidden="true"></span>' +
+                        "Creating account\u2026";
+                }
             });
+        }
+        try {
+            const response = await authPost("/auth/register",
+                { name: name, email: email, password: password }, false);
 
             const data = await response.json().catch(function () { return null; });
             if (response.ok) {

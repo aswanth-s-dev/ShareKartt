@@ -52,8 +52,13 @@ else:
     # applies to this transaction only and reverts at commit.
     @event.listens_for(engine, "begin")
     def _set_statement_timeout(connection):
-        connection.exec_driver_sql("SET LOCAL statement_timeout = '15s'")
-        connection.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
+        # One round-trip, not two: the database is in another region
+        # from the API, so every extra statement here is paid on
+        # every single request.
+        connection.exec_driver_sql(
+            "SET LOCAL statement_timeout = '15s'; "
+            "SET LOCAL lock_timeout = '5s'"
+        )
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 Base = declarative_base()

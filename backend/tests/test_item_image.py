@@ -142,9 +142,8 @@ def test_community_item_photo_visibility(client):
 
 
 def test_image_migration_is_safe_to_rerun(client):
-    # On SQLite these are no-ops (create_all made the full table);
-    # on Postgres they are ADD COLUMN IF NOT EXISTS. Either way,
-    # calling them again must not raise.
-    main.ensure_post_image_columns()
-    main.ensure_post_image_columns()
-    main.ensure_tracking_columns()
+    # On SQLite this is create_all (full table already); on
+    # Postgres it checks information_schema and only ALTERs what
+    # is missing. Either way, calling it again must not raise.
+    main.ensure_schema()
+    main.ensure_schema()
