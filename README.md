@@ -165,6 +165,42 @@ object storage (S3/Cloudinary) with URLs in the same columns. There
 is no image moderation yet; that is future work before any public
 launch beyond a college demo.
 
+## Nearby map and distance sorting
+
+Members can opt in to sharing an **approximate** location so others
+can find items near them. Privacy is enforced on the server, not
+just promised in the UI:
+
+- **Off by default, opt-in only.** Nothing is stored until the user
+  turns sharing on (Nearby page toggle or profile card). The
+  browser is asked for device location only on a tap, never on
+  page load. If permission is denied, tapping the map picks an
+  area manually.
+- **Coarse only.** Coordinates are rounded to 2 decimal places
+  (a ~1 km grid) in the browser and again on the server before
+  storage (`user_profiles.approx_lat/approx_lng`). Exact device
+  coordinates are never stored and never returned by any endpoint.
+  Turning sharing off **deletes** the stored point.
+- **Caller coordinates are not stored.** `GET /nearby?lat=&lng=` and
+  the feed's `sort=nearest` coarsen the caller's point the same way
+  and use it only for that request; without coordinates they fall
+  back to the caller's saved point, and with neither they return
+  422 rather than guessing.
+- **Distances are haversine** on the coarse points, rounded to
+  0.1 km ("~2.3 km away") — approximate by design. A bounding-box
+  prefilter keeps the Python haversine off the whole table.
+  `GET /nearby` returns opted-in users (never the caller) with
+  coarse point, distance, open-item count and up to 3 item
+  summaries; radius is bounded to 50 km. Feed cards carry
+  `distance_km` when known; owners without a shared area sort last.
+- **Map:** Leaflet 1.9.4 (pinned + SRI) with OpenStreetMap tiles —
+  free, no API key. Tile requests go from the browser to
+  OpenStreetMap (noted in the privacy policy).
+- **Scale-up path:** PostGIS `geography` column + GiST index and
+  `ST_DWithin`/`ST_Distance` server-side, replacing the
+  bounding-box + Python haversine. The API shape would not change.
+
+
 ## Google sign-in
 
 Optional and dormant until configured: without `GOOGLE_CLIENT_ID` the
@@ -290,6 +326,7 @@ token; cookie-authenticated mutations also need the
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
 | Chat        | `GET/POST /requests/{id}/messages`, `GET/POST /offers/{id}/messages` |
 | Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `PUT /me/avatar`, `GET /users/{id}/posts` |
+| Nearby      | `GET/PUT /me/location`, `GET /nearby?lat=&lng=&radius_km=`, `GET /posts?sort=nearest&lat=&lng=` |
 
 Full interactive documentation is at `/docs` on the running API.
 

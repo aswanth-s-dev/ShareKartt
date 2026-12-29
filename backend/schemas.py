@@ -115,6 +115,10 @@ class PostOut(BaseModel):
     offer_count: int = 0         # how many people offered help (requests)
     i_offered: bool = False      # have I already offered help? (requests)
     i_requested: bool = False    # do I already have an open borrow request? (offers)
+    # Approximate distance to the owner, only when the caller gave
+    # a location (sort=nearest) and the owner opted in to sharing
+    # theirs. Null otherwise; never derived from exact coordinates.
+    distance_km: Optional[float] = None
 
 class PostImageOut(BaseModel):
     # Full-size item photo (data URL), fetched only when the detail
@@ -267,6 +271,53 @@ class ProfileOut(BaseModel):
     posts_count: int
     lent_count: int
     borrowed_count: int
+    # Location sharing state; coordinates only on your own profile.
+    share_location: bool = False
+    approx_lat: Optional[float] = None
+    approx_lng: Optional[float] = None
+    location_updated_at: Optional[datetime] = None
+
+class LocationUpdate(BaseModel):
+    # share=False deletes any stored coordinates. share=True needs
+    # lat/lng; the server coarsens them to a ~1 km grid before
+    # storing, so exact coordinates never reach the database.
+    share: bool
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180)
+
+    @field_validator("lat", "lng", mode="before")
+    @classmethod
+    def coords_not_bool(cls, value):
+        return _reject_bool(value)
+
+
+class LocationOut(BaseModel):
+    share_location: bool = False
+    approx_lat: Optional[float] = None
+    approx_lng: Optional[float] = None
+    location_updated_at: Optional[datetime] = None
+
+
+class NearbyItemOut(BaseModel):
+    id: int
+    title: str
+    terms: Optional[str]
+    price: Optional[float]
+    image_thumb: Optional[str] = None
+
+
+class NearbyUserOut(BaseModel):
+    user_id: int
+    name: str
+    avatar: Optional[str] = None
+    # Coarse (~1 km grid) point the user opted in to sharing, and
+    # the approximate distance from the caller's coarse point.
+    approx_lat: float
+    approx_lng: float
+    distance_km: float
+    open_item_count: int
+    items: list[NearbyItemOut] = []
+
 
 class MemberOut(BaseModel):
     user_id: int

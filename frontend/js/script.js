@@ -808,6 +808,56 @@ const TERMS_INFO = {
 };
 
 // "2h ago", "Yesterday" ... (shared copy for the detail sheet)
+
+/* =========================
+   APPROXIMATE LOCATION (Nearby)
+   Opt-in only, and only ever coarse: coordinates are rounded
+   to a ~1 km grid here AND again on the server before storage.
+   The browser is asked for location only when the user taps a
+   button -- never automatically on page load.
+========================= */
+
+function coarsenCoord(value) {
+    const rounded = Math.round(Number(value) * 100) / 100;
+    return rounded === 0 ? 0 : rounded;   // avoid -0
+}
+
+function coarsePoint(lat, lng) {
+    return { lat: coarsenCoord(lat), lng: coarsenCoord(lng) };
+}
+
+// "~2.3 km away" / "under 1 km away"; null when unknown.
+function formatDistance(km) {
+    if (km === null || km === undefined || !isFinite(km)) { return null; }
+    if (km < 1) { return "under 1 km away"; }
+    return "~" + Number(km).toFixed(1) + " km away";
+}
+
+// Ask the browser for the device location (user tap only).
+// Resolves with the COARSE point; rejects with a readable reason.
+function browserLocation() {
+    return new Promise(function (resolve, reject) {
+        if (!navigator.geolocation) {
+            reject(new Error("This browser does not support location. " +
+                "You can tap the map to pick your area instead."));
+            return;
+        }
+        navigator.geolocation.getCurrentPosition(
+            function (position) {
+                resolve(coarsePoint(position.coords.latitude,
+                                    position.coords.longitude));
+            },
+            function (error) {
+                reject(new Error(error && error.code === 1
+                    ? "Location permission was denied. You can tap the " +
+                      "map to pick your area instead."
+                    : "Could not get your location. You can tap the " +
+                      "map to pick your area instead."));
+            },
+            { timeout: 15000, maximumAge: 300000 });
+    });
+}
+
 function relativeTime(iso) {
     let text = String(iso);
     if (!/[zZ]|[+-]\d\d:?\d\d$/.test(text)) { text += "Z"; }
@@ -1393,7 +1443,7 @@ async function authPost(path, body, retry) {
 }
 
 // Pages that need a login
-const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html"];
+const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html", "nearby.html"];
 const currentPage = window.location.pathname.split("/").pop() || "index.html";
 
 // Talk to the backend. Sends the session cookie, and turns errors
@@ -1806,6 +1856,8 @@ if (feed) {
     let searchTimer = null;
     const PAGE_SIZE = 50;
     let feedHasMore = false;   // a full page came back: older items exist
+    let nearestFirst = false;  // sort by approximate owner distance
+    let myPoint = null;        // coarse {lat, lng} once known
 
     /* ----- small helpers ----- */
 
@@ -1824,6 +1876,17 @@ if (feed) {
     }
 
     /* ----- the "new post" form and the message line (built here, no HTML edits needed) ----- */
+
+    feed.insertAdjacentHTML(
+        "beforebegin",
+        '<div class="feed-sort">' +
+            '<button type="button" class="mini-btn" id="nearestToggle" ' +
+                'aria-pressed="false"><i data-lucide="map-pin"></i>' +
+                '<span>Nearest first</span></button>' +
+            '<a class="mini-btn" href="nearby.html">' +
+                '<i data-lucide="map"></i><span>Open map</span></a>' +
+            '<span class="note" id="nearestStatus"></span>' +
+        '</div>');
 
     feed.insertAdjacentHTML(
         "beforebegin",
@@ -1888,6 +1951,8 @@ if (feed) {
     async function loadPosts(append) {
         const asked = searchText.trim();
         const type = activeType;
+        const nearest = nearestFirst;
+        const point = myPoint;
         // Filter on the SERVER: filtering page 1 in the browser hid
         // older rentals/giveaways behind newer lends.
         const params = new URLSearchParams({
@@ -1896,9 +1961,17 @@ if (feed) {
         });
         if (asked) { params.set("q", asked); }
         if (type !== "all") { params.set("terms", type); }
+        if (nearest) {
+            params.set("sort", "nearest");
+            if (point) {
+                params.set("lat", String(point.lat));
+                params.set("lng", String(point.lng));
+            }
+        }
         const data = await api("/posts?" + params.toString());
         // A slower earlier search must not overwrite newer results.
-        if (data && asked === searchText.trim() && type === activeType) {
+        if (data && asked === searchText.trim() && type === activeType
+                && nearest === nearestFirst) {
             posts = append ? posts.concat(data) : data;
             feedHasMore = data.length === PAGE_SIZE;
         }
@@ -2020,7 +2093,13 @@ if (feed) {
                 postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
-                    '<p class="post-where"><i data-lucide="globe"></i>Public</p>' +
+                    '<p class="post-where"><i data-lucide="globe"></i>Public' +
+                        (formatDistance(post.distance_km)
+                            ? ' &middot; <span class="distance-badge">' +
+                              escapeHtml(formatDistance(post.distance_km)) +
+                              '</span>'
+                            : '') +
+                    '</p>' +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
@@ -2084,6 +2163,48 @@ if (feed) {
 
     makeCardsClickable(feed, function (id) {
         return posts.find(function (p) { return p.id === id; });
+    });
+
+    // "Nearest first": use the saved coarse point if sharing is
+    // on, otherwise ask the browser (this tap is the permission
+    // moment). Nothing is stored by sorting alone.
+    const nearestToggle = document.getElementById("nearestToggle");
+    const nearestStatus = document.getElementById("nearestStatus");
+    nearestToggle.addEventListener("click", async function () {
+        if (nearestFirst) {
+            nearestFirst = false;
+            nearestToggle.classList.remove("primary");
+            nearestToggle.setAttribute("aria-pressed", "false");
+            nearestStatus.textContent = "";
+            refreshFeed();
+            return;
+        }
+        const restore = setBusy(nearestToggle, "Locating\u2026");
+        try {
+            if (!myPoint) {
+                const saved = await api("/me/location").catch(function () {
+                    return null;
+                });
+                if (saved && saved.share_location) {
+                    myPoint = { lat: saved.approx_lat, lng: saved.approx_lng };
+                }
+            }
+            if (!myPoint) { myPoint = await browserLocation(); }
+            nearestFirst = true;
+            nearestToggle.classList.add("primary");
+            nearestToggle.setAttribute("aria-pressed", "true");
+            nearestStatus.textContent =
+                "Sorted by approximate distance. Owners who do not " +
+                "share their area appear last.";
+            refreshFeed();
+        } catch (error) {
+            toast(error.message, "error");
+            nearestStatus.innerHTML =
+                'No location yet. <a href="nearby.html">Pick your area ' +
+                'on the map</a> instead.';
+        } finally {
+            restore();
+        }
     });
 
     filterButtons.forEach(function (button) {
@@ -3673,6 +3794,40 @@ if (profileApp) {
         );
     }
 
+
+    // Opt-in approximate location, own profile only. The exact
+    // device location is rounded to a ~1 km grid in the browser
+    // and again on the server; turning it off deletes it.
+    function locationCardHtml(p) {
+        if (!p.is_me) { return ""; }
+        const on = Boolean(p.share_location);
+        return (
+            '<section class="location-card">' +
+                '<h2 class="section-title">Nearby map</h2>' +
+                '<p class="note">' + (on
+                    ? 'You are sharing your approximate area (rounded to ' +
+                      'about 1 km). Members near you can see your area on ' +
+                      'the map and how far your items are from them.'
+                    : 'Share your approximate area so nearby members can ' +
+                      'find your items, and you can sort by distance. ' +
+                      'Only a rounded ~1 km area is stored, never your ' +
+                      'exact location.') +
+                '</p>' +
+                '<div class="form-actions">' +
+                    (on
+                        ? '<button type="button" class="mini-btn" ' +
+                              'data-act="location-off">Stop sharing</button>' +
+                          '<button type="button" class="mini-btn" ' +
+                              'data-act="location-update">Update my area</button>'
+                        : '<button type="button" class="mini-btn primary" ' +
+                              'data-act="location-on">' +
+                              'Share my approximate location</button>') +
+                    '<a class="mini-btn" href="nearby.html">Open nearby map</a>' +
+                '</div>' +
+            '</section>'
+        );
+    }
+
     function postCard(post) {
 
         const info = typeInfo[post.terms] || typeInfo.lend;
@@ -3734,6 +3889,8 @@ if (profileApp) {
             (editing ? editFormHtml(p) : '') +
 
             statsHtml(p) +
+
+            locationCardHtml(p) +
 
             '<h2 class="section-title">' + (p.is_me ? 'Your public items' : 'Shared by ' + escapeHtml(firstName)) + '</h2>' +
 
@@ -3902,6 +4059,40 @@ if (profileApp) {
             if (post) { openItemDetail(post, button, true); }
         }
         if (act === "delete-post") { deletePost(Number(button.dataset.id), button); }
+
+        if (act === "location-on" || act === "location-update") {
+            const restore = setBusy(button, "Locating\u2026");
+            browserLocation()
+                .then(function (point) {
+                    return api("/me/location", {
+                        method: "PUT",
+                        body: JSON.stringify({ share: true,
+                                               lat: point.lat,
+                                               lng: point.lng })
+                    });
+                })
+                .then(function (saved) {
+                    Object.assign(profile, saved);
+                    render();
+                    say("Approximate location sharing is on.", "success");
+                })
+                .catch(function (error) { toast(error.message, "error"); })
+                .finally(restore);
+        }
+        if (act === "location-off") {
+            const restore = setBusy(button, "Turning off\u2026");
+            api("/me/location", {
+                method: "PUT",
+                body: JSON.stringify({ share: false })
+            }).then(function (saved) {
+                Object.assign(profile, saved);
+                render();
+                say("Location sharing is off and the stored area " +
+                    "was deleted.", "success");
+            }).catch(function (error) {
+                toast(error.message, "error");
+            }).finally(restore);
+        }
     });
 
     makeCardsClickable(profileApp, function (id) {
@@ -4291,5 +4482,314 @@ if (trackingApp) {
             showLoadError(listEl, error.message, start);
         }
     }
+    start();
+}
+
+
+/* =========================
+   10. NEARBY PAGE (nearby.html)
+   Map of opted-in members (Leaflet + OpenStreetMap tiles),
+   nearest first. Location is asked for only on a tap; tapping
+   the map picks an area manually when permission is denied.
+   Only coarse (~1 km) points ever leave the browser.
+========================= */
+
+const nearbyApp = document.getElementById("nearbyApp");
+
+if (nearbyApp) {
+
+    const mapEl = document.getElementById("nearbyMap");
+    const listEl = document.getElementById("nearbyList");
+    const emptyEl = document.getElementById("nearbyEmpty");
+    const countEl = document.getElementById("nearbyCount");
+    const statusEl = document.getElementById("nearbyStatus");
+    const locateBtn = document.getElementById("nearbyLocate");
+    const radiusSelect = document.getElementById("nearbyRadius");
+    const shareToggle = document.getElementById("nearbyShare");
+
+    const DEFAULT_CENTRE = { lat: 11.26, lng: 75.78 };   // Calicut
+    let centre = null;          // coarse search centre, once known
+    let sharing = false;        // opt-in state from the server
+    let users = [];             // from GET /nearby, nearest first
+    let map = null;
+    let markerLayer = null;
+    let centreMarker = null;
+    const markersByUser = {};
+    let loadSeq = 0;            // stale responses must not win
+
+    function setStatus(text) { statusEl.textContent = text || ""; }
+
+    function initMap() {
+        if (!window.L) {
+            mapEl.innerHTML = '<p class="empty-state">The map could ' +
+                'not load. The list below still works once you set ' +
+                'your area.</p>';
+            return;
+        }
+        map = L.map(mapEl).setView(
+            [DEFAULT_CENTRE.lat, DEFAULT_CENTRE.lng], 11);
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            maxZoom: 19,
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        }).addTo(map);
+        markerLayer = L.layerGroup().addTo(map);
+        // Manual fallback: tap the map to pick your area. This is
+        // also how you search somewhere else without moving.
+        map.on("click", function (event) {
+            setCentre(coarsePoint(event.latlng.lat, event.latlng.lng),
+                      "manual");
+        });
+    }
+
+    function drawCentre() {
+        if (!map || !centre) { return; }
+        if (centreMarker) { centreMarker.remove(); }
+        centreMarker = L.circleMarker([centre.lat, centre.lng], {
+            radius: 8, color: "#1e3a5f", weight: 2,
+            fillColor: "#3b82f6", fillOpacity: 0.7
+        }).addTo(map).bindTooltip("Your approximate area");
+    }
+
+    function markerIcon(user) {
+        const src = safeAvatarSrc(user.avatar);
+        const inner = src
+            ? '<img src="' + escapeHtml(src) + '" alt="">'
+            : '<span>' + escapeHtml(initialsOf(user.name)) + '</span>';
+        return L.divIcon({
+            className: "nearby-marker",
+            html: '<div class="nearby-marker-inner">' + inner + '</div>',
+            iconSize: [40, 40],
+            iconAnchor: [20, 20]
+        });
+    }
+
+    function popupHtml(user) {
+        const items = (user.items || []).map(function (item) {
+            return '<li>' + escapeHtml(item.title) +
+                (item.terms === "rent" && item.price
+                    ? ' &middot; \u20B9' + escapeHtml(item.price) + '/day'
+                    : '') + '</li>';
+        }).join("");
+        return '<div class="nearby-popup">' +
+            '<strong>' + escapeHtml(user.name) + '</strong>' +
+            '<p>' + escapeHtml(formatDistance(user.distance_km) || "") +
+            ' &middot; ' + user.open_item_count +
+            (user.open_item_count === 1 ? " item" : " items") + ' shared</p>' +
+            (items ? '<ul>' + items + '</ul>' : '') +
+            '<a href="profile.html#' + user.user_id + '">View items</a>' +
+            '</div>';
+    }
+
+    function drawMarkers() {
+        if (!map || !markerLayer) { return; }
+        markerLayer.clearLayers();
+        Object.keys(markersByUser).forEach(function (key) {
+            delete markersByUser[key];
+        });
+        users.forEach(function (user) {
+            const marker = L.marker([user.approx_lat, user.approx_lng],
+                                    { icon: markerIcon(user) })
+                .addTo(markerLayer)
+                .bindPopup(popupHtml(user));
+            markersByUser[user.user_id] = marker;
+        });
+    }
+
+    function renderList() {
+        listEl.innerHTML = users.map(function (user) {
+            const itemTitles = (user.items || []).map(function (item) {
+                return escapeHtml(item.title);
+            }).join(", ");
+            return '<article class="nearby-card" data-user-id="' +
+                user.user_id + '" tabindex="0" role="button" ' +
+                'aria-label="Show ' + escapeHtml(user.name) +
+                ' on the map">' +
+                avatarHtml(user.name, user.avatar) +
+                '<div class="grow">' +
+                    '<h3>' + escapeHtml(user.name) + '</h3>' +
+                    '<p class="c-meta">' +
+                        escapeHtml(formatDistance(user.distance_km) || "") +
+                        ' &middot; ' + user.open_item_count +
+                        (user.open_item_count === 1 ? " item" : " items") +
+                    '</p>' +
+                    (itemTitles
+                        ? '<p class="note">' + itemTitles + '</p>' : '') +
+                '</div>' +
+                '<a class="mini-btn" href="profile.html#' + user.user_id +
+                    '">View items</a>' +
+            '</article>';
+        }).join("");
+
+        countEl.textContent = centre
+            ? users.length + (users.length === 1 ? " member" : " members") +
+              " within " + radiusSelect.value + " km"
+            : "";
+        emptyEl.hidden = users.length !== 0;
+        if (!users.length) {
+            emptyEl.textContent = centre
+                ? "Nobody sharing their area within " +
+                  radiusSelect.value + " km yet. Try a wider radius, " +
+                  "or invite your community to turn sharing on."
+                : "Tap \u201CUse my location\u201D, or tap the map to " +
+                  "pick your area, to see members near you.";
+        }
+        renderIcons();
+    }
+
+    async function loadNearby() {
+        if (!centre) { users = []; drawMarkers(); renderList(); return; }
+        const seq = ++loadSeq;
+        const params = new URLSearchParams({
+            lat: String(centre.lat),
+            lng: String(centre.lng),
+            radius_km: radiusSelect.value,
+            limit: "50"
+        });
+        try {
+            const data = await api("/nearby?" + params.toString());
+            if (seq !== loadSeq) { return; }
+            users = data || [];
+        } catch (error) {
+            if (seq !== loadSeq) { return; }
+            users = [];
+            showLoadError(listEl, error.message, loadNearby);
+            emptyEl.hidden = true;
+            countEl.textContent = "";
+            drawMarkers();
+            return;
+        }
+        drawMarkers();
+        renderList();
+    }
+
+    // A new centre (device, saved, or map tap). If sharing is on,
+    // the coarse point is saved; otherwise it only searches.
+    async function setCentre(point, source) {
+        centre = point;
+        if (map) { map.setView([point.lat, point.lng],
+                               Math.max(map.getZoom(), 11)); }
+        drawCentre();
+        if (sharing) {
+            try {
+                await api("/me/location", {
+                    method: "PUT",
+                    body: JSON.stringify({ share: true,
+                                           lat: point.lat,
+                                           lng: point.lng })
+                });
+                setStatus("Sharing your approximate area. " +
+                          "Only a rounded ~1 km area is stored.");
+            } catch (error) {
+                toast(error.message, "error");
+            }
+        } else if (source === "manual") {
+            setStatus("Showing members near the area you tapped. " +
+                      "Turn on sharing to appear on the map yourself.");
+        }
+        loadNearby();
+    }
+
+    locateBtn.addEventListener("click", async function () {
+        const restore = setBusy(locateBtn, "Locating\u2026");
+        try {
+            const point = await browserLocation();
+            await setCentre(point, "device");
+        } catch (error) {
+            toast(error.message, "error");
+            setStatus("Location unavailable. Tap the map to pick " +
+                      "your area instead.");
+        } finally {
+            restore();
+        }
+    });
+
+    radiusSelect.addEventListener("change", loadNearby);
+
+    shareToggle.addEventListener("change", async function () {
+        if (shareToggle.checked) {
+            // Turning sharing on needs a point: current centre, or
+            // ask the browser now (this toggle is the tap).
+            try {
+                const point = centre || await browserLocation();
+                await api("/me/location", {
+                    method: "PUT",
+                    body: JSON.stringify({ share: true,
+                                           lat: point.lat,
+                                           lng: point.lng })
+                });
+                sharing = true;
+                setStatus("Sharing your approximate area. " +
+                          "Only a rounded ~1 km area is stored.");
+                if (!centre) { await setCentre(point, "device"); }
+            } catch (error) {
+                shareToggle.checked = false;
+                toast(error.message, "error");
+                setStatus("Sharing is still off. Tap the map to " +
+                          "pick your area, then turn sharing on.");
+            }
+        } else {
+            try {
+                await api("/me/location", {
+                    method: "PUT",
+                    body: JSON.stringify({ share: false })
+                });
+                sharing = false;
+                setStatus("Sharing is off and the stored area " +
+                          "was deleted.");
+                loadNearby();
+            } catch (error) {
+                shareToggle.checked = true;
+                toast(error.message, "error");
+            }
+        }
+    });
+
+    // List <-> map sync: clicking a card pans to its marker.
+    function focusUser(userId) {
+        const user = users.find(function (u) { return u.user_id === userId; });
+        const marker = markersByUser[userId];
+        if (user && map && marker) {
+            map.setView([user.approx_lat, user.approx_lng],
+                        Math.max(map.getZoom(), 13));
+            marker.openPopup();
+        }
+    }
+    listEl.addEventListener("click", function (event) {
+        if (event.target.closest("a")) { return; }
+        const card = event.target.closest(".nearby-card");
+        if (card) { focusUser(Number(card.dataset.userId)); }
+    });
+    listEl.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" && event.key !== " ") { return; }
+        const card = event.target.closest(".nearby-card");
+        if (card) {
+            event.preventDefault();
+            focusUser(Number(card.dataset.userId));
+        }
+    });
+
+    async function start() {
+        initMap();
+        renderList();
+        try {
+            const saved = await api("/me/location");
+            if (saved && saved.share_location) {
+                sharing = true;
+                shareToggle.checked = true;
+                centre = { lat: saved.approx_lat, lng: saved.approx_lng };
+                if (map) { map.setView([centre.lat, centre.lng], 12); }
+                drawCentre();
+                setStatus("Sharing your approximate area.");
+                loadNearby();
+            } else {
+                setStatus("Sharing is off. Tap \u201CUse my " +
+                          "location\u201D or tap the map to explore.");
+            }
+        } catch (error) {
+            setStatus(error.message);
+        }
+        renderIcons();
+    }
+
     start();
 }

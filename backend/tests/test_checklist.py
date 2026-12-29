@@ -15,7 +15,7 @@ from database import engine
 POST_KEYS = {
     "id", "kind", "title", "description", "terms", "price", "status",
     "created_at", "author_name", "author_avatar", "author_id", "community_id",
-    "is_mine", "offer_count", "i_offered", "i_requested", "image_thumb",
+    "is_mine", "offer_count", "i_offered", "i_requested", "distance_km", "image_thumb",
 }
 
 

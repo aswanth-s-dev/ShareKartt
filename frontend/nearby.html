@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="See ShareKart members sharing items near you">
+
+    <title>Nearby | ShareKart</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2720%27 fill=%27%231e3a5f%27/%3E%3Ctext x=%2750%27 y=%2768%27 font-size=%2758%27 text-anchor=%27middle%27 fill=%27white%27 font-family=%27sans-serif%27 font-weight=%27bold%27%3ES%3C/text%3E%3C/svg%3E">
+
+    <!-- CSS -->
+    <link rel="stylesheet" href="css/style.css?v=20261229-nearby">
+    <link rel="stylesheet" href="css/home.css?v=20261229-nearby">
+    <link rel="stylesheet" href="css/pages.css?v=20261229-nearby">
+
+    <!-- Leaflet map (pinned + SRI, like the icon script).
+         Tiles come from OpenStreetMap: free, no API key. -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+          integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
+          crossorigin="anonymous">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+            integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
+            crossorigin="anonymous" defer></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@1.96.0/dist/umd/lucide.min.js" integrity="sha384-pCpzBAhbUvzob+JhWwO2IDuVvjbxosYZPe/7lSsOKZkaFA1ZrCfu4oSgZrj69AXt" crossorigin="anonymous" defer></script>
+
+    <!-- JavaScript -->
+    <script src="js/script.js?v=20261229-nearby" defer></script>
+</head>
+
+<body class="nearby-page">
+
+    <header class="topbar">
+
+        <a class="logo" href="index.html">ShareKart</a>
+
+        <div class="topbar-actions">
+            <a class="icon-button" href="#" aria-label="Notifications">
+                <i data-lucide="bell"></i>
+            </a>
+            <div class="user-menu">
+                <button type="button" class="avatar avatar-lg" id="userMenuButton"
+                        aria-label="Your account" aria-haspopup="true" aria-expanded="false">U</button>
+                <div class="menu-panel" id="userMenuPanel" hidden>
+                    <p class="menu-name" id="menuName"></p>
+                    <p class="menu-email" id="menuEmail"></p>
+                    <a href="profile.html">My profile</a>
+                    <a href="nearby.html">Nearby</a>
+                    <a href="tracking.html">Tracking</a>
+                    <a href="login.html">Sign out</a>
+                </div>
+            </div>
+        </div>
+
+    </header>
+
+    <div class="layout">
+
+        <aside class="sidebar">
+            <nav class="account-links" aria-label="Menu">
+                <p class="sidebar-title">Menu</p>
+                <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+                <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+                <a href="nearby.html" class="active" aria-current="page"><i data-lucide="map-pin"></i><span>Nearby</span></a>
+                <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+                <a href="tracking.html"><i data-lucide="package-check"></i><span>Tracking</span></a>
+                <a href="profile.html"><i data-lucide="user"></i><span>My profile</span></a>
+                <a href="login.html"><i data-lucide="log-out"></i><span>Sign out</span></a>
+            </nav>
+        </aside>
+
+        <main class="content" id="nearbyApp">
+            <div class="content-head">
+                <h1>Nearby</h1>
+                <p id="nearbyCount" aria-live="polite"></p>
+            </div>
+            <p class="content-sub">
+                Members who chose to share their approximate area, nearest first.
+                Locations are rounded to about a 1&nbsp;km grid — never an exact address.
+            </p>
+
+            <section class="nearby-controls" aria-label="Nearby controls">
+                <button type="button" class="mini-btn primary" id="nearbyLocate">
+                    <i data-lucide="locate-fixed"></i><span>Use my location</span>
+                </button>
+                <label class="nearby-radius" for="nearbyRadius">Within
+                    <select id="nearbyRadius">
+                        <option value="2">2 km</option>
+                        <option value="5">5 km</option>
+                        <option value="10" selected>10 km</option>
+                        <option value="25">25 km</option>
+                        <option value="50">50 km</option>
+                    </select>
+                </label>
+                <label class="nearby-share" for="nearbyShare">
+                    <input type="checkbox" id="nearbyShare">
+                    <span>Share my approximate location</span>
+                </label>
+                <p class="note nearby-privacy">
+                    Sharing is optional and off by default. When on, other members
+                    see your area on this map and how far your items are from them.
+                    Your exact location is never stored. Turn it off any time and
+                    the stored area is deleted.
+                </p>
+                <p class="note" id="nearbyStatus" role="status"></p>
+            </section>
+
+            <div class="nearby-layout">
+                <div id="nearbyMap" class="nearby-map" role="application"
+                     aria-label="Map of nearby ShareKart members"></div>
+                <section class="nearby-list-wrap" aria-label="Nearby members">
+                    <div id="nearbyList"></div>
+                    <p class="empty-state" id="nearbyEmpty" hidden></p>
+                </section>
+            </div>
+        </main>
+
+    </div>
+
+    <!-- Mobile bottom bar keeps its five slots; Nearby is in the
+         avatar menu and linked from the Home sort toggle. -->
+    <nav class="bottom-nav" aria-label="Main">
+        <a href="index.html"><i data-lucide="house"></i><span>Home</span></a>
+        <a href="messages.html"><i data-lucide="message-circle"></i><span>Messages</span></a>
+        <a href="index.html#post" class="bottom-post" aria-label="Share an item"><i data-lucide="plus"></i></a>
+        <a href="communities.html"><i data-lucide="users"></i><span>Communities</span></a>
+        <a href="tracking.html"><i data-lucide="package-check"></i><span>Tracking</span></a>
+    </nav>
+
+</body>
+</html>

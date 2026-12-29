@@ -1,5 +1,5 @@
 from database import Base
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Numeric, UniqueConstraint, func
+from sqlalchemy import Boolean, Column, Float, Integer, String, Text, DateTime, ForeignKey, Numeric, UniqueConstraint, func
 from sqlalchemy.orm import relationship
 
 class User(Base):
@@ -140,4 +140,12 @@ class UserProfile(Base):
     bio = Column(Text)
     location = Column(String(100))
     avatar = Column(Text)   # profile picture: small data URL (upload) or https URL (Google)
+    # Opt-in approximate location for the Nearby map. Only ever a
+    # coarse (~1 km grid) point: the server rounds coordinates to
+    # 2 decimal places before storing, and turning sharing off
+    # deletes them. Exact device coordinates are never stored.
+    share_location = Column(Boolean, default=False)
+    approx_lat = Column(Float)
+    approx_lng = Column(Float)
+    location_updated_at = Column(DateTime(timezone=True))
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

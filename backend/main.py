@@ -15,6 +15,7 @@ import binascii
 import copy
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -54,6 +55,12 @@ _ADDED_COLUMNS = {
     },
     "users": {
         "google_sub": "VARCHAR(255)",
+    },
+    "user_profiles": {
+        "share_location": "BOOLEAN DEFAULT FALSE",
+        "approx_lat": "DOUBLE PRECISION",
+        "approx_lng": "DOUBLE PRECISION",
+        "location_updated_at": "TIMESTAMPTZ",
     },
 }
 
@@ -954,6 +961,110 @@ def validate_post_images(data):
     )
 
 
+# ---------------------------------------------------------
+# Approximate location (Nearby map)
+#
+# Privacy rules, enforced here on the server because anything
+# the browser sends can be faked:
+#  * Opt-in only. Nothing is stored until the user turns
+#    sharing on; turning it off deletes the coordinates.
+#  * Coordinates are coarsened to a ~1 km grid (2 decimal
+#    places) BEFORE storage. Exact device coordinates are
+#    never stored and never returned by any endpoint.
+#  * The caller's own coordinates on /nearby and the feed are
+#    coarsened the same way and not stored at all.
+# Distances are haversine on the coarse points, so they are
+# approximate by design ("~2.3 km away", not an address).
+# At real scale this becomes a PostGIS geography column with
+# a GiST index; at college scale a bounding-box prefilter
+# plus haversine in Python is honest and dependency-free.
+# ---------------------------------------------------------
+
+def coarsen(value):
+    """Round a coordinate to the ~1 km grid (2 decimal places)."""
+    rounded = round(float(value), 2)
+    return 0.0 if rounded == 0 else rounded   # avoid -0.0
+
+
+def haversine_km(lat1, lng1, lat2, lng2):
+    """Great-circle distance in km between two points."""
+    radius = 6371.0088
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lng2 - lng1)
+    a = (math.sin(d_phi / 2) ** 2
+         + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2)
+    return 2 * radius * math.asin(min(1.0, math.sqrt(a)))
+
+
+def coarse_point(lat, lng):
+    """Validate + coarsen a caller-supplied point, or 422."""
+    if lat is None or lng is None:
+        raise HTTPException(status_code=422,
+                            detail="Both lat and lng are required")
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise HTTPException(status_code=422, detail="Invalid coordinates")
+    return coarsen(lat), coarsen(lng)
+
+
+def saved_point(db, user_id):
+    """The user's stored coarse point, or None if not sharing."""
+    profile = db.get(models.UserProfile, user_id)
+    if (profile and profile.share_location
+            and profile.approx_lat is not None
+            and profile.approx_lng is not None):
+        return profile.approx_lat, profile.approx_lng
+    return None
+
+
+def resolve_centre(db, user, lat, lng):
+    """Search centre: explicit coords (coarsened, not stored),
+    else the caller's saved point, else a clear 422."""
+    if lat is not None or lng is not None:
+        return coarse_point(lat, lng)
+    point = saved_point(db, user.id)
+    if point is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Share your approximate location or pass lat/lng")
+    return point
+
+
+# Location updates are cheap to spam and each one invalidates
+# the feed cache, so cap them per user (in-memory, like the
+# auth limiter; resets on restart).
+_location_updates = defaultdict(deque)
+_location_lock = threading.Lock()
+LOCATION_UPDATE_LIMIT = 30        # per minute per user
+
+
+def check_location_rate(user_id):
+    now = time.monotonic()
+    with _location_lock:
+        stamps = _location_updates[user_id]
+        while stamps and stamps[0] <= now - 60:
+            stamps.popleft()
+        if len(stamps) >= LOCATION_UPDATE_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many location updates. Try again in a minute.")
+        stamps.append(now)
+        if len(_location_updates) > 10000:   # bound memory
+            for uid in [u for u, d in _location_updates.items() if not d]:
+                del _location_updates[uid]
+
+
+def location_to_dict(profile):
+    if not profile or not profile.share_location:
+        return {"share_location": False, "approx_lat": None,
+                "approx_lng": None, "location_updated_at": None}
+    return {"share_location": True,
+            "approx_lat": profile.approx_lat,
+            "approx_lng": profile.approx_lng,
+            "location_updated_at": profile.location_updated_at}
+
+
+
 def avatar_for(db, user_id):
     """One user's avatar (data URL / https URL / None)."""
     profile = db.get(models.UserProfile, user_id)
@@ -996,6 +1107,7 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
         "offer_count": 0,
         "i_offered": False,
         "i_requested": False,
+        "distance_km": None,
     }
     # Extra facts that depend on WHO is looking at the post.
     # For a single post we can query them directly; for a list,
@@ -1024,7 +1136,7 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
     return data
 
 
-def posts_to_dict(posts, viewer, db):
+def posts_to_dict(posts, viewer, db, distances=None):
     """Convert a list of posts to dicts in a constant number of queries.
 
     The naive version asks the database about every post one by one
@@ -1075,6 +1187,7 @@ def posts_to_dict(posts, viewer, db):
             "offer_count": offer_counts.get(p.id, 0),
             "i_offered": p.id in i_offered_ids,
             "i_requested": p.id in i_requested_ids,
+            "distance_km": (distances or {}).get(p.author_id),
         })
         for p in posts
     ]
@@ -1106,6 +1219,14 @@ def create_post(data: schemas.PostCreate,
 @app.get("/posts", response_model=list[schemas.PostOut])
 def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$"),
                q: str | None = Query(None, max_length=100),
+               # sort=nearest orders by approximate distance to the
+               # owner (owners who do not share a location go last).
+               # lat/lng is the caller's point: coarsened server-side
+               # and never stored; without it, the caller's saved
+               # point is used, and with neither it is a 422.
+               sort: str = Query("newest", pattern="^(newest|nearest)$"),
+               lat: float | None = Query(None, ge=-90, le=90),
+               lng: float | None = Query(None, ge=-180, le=180),
                # Pagination: ?limit=20&offset=40 returns items 41-60.
                # The default matches the old fixed cap, so existing
                # clients see exactly what they saw before. The bounds
@@ -1114,13 +1235,19 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
                offset: int = Query(0, ge=0, le=100000),
                db: Session = Depends(get_db),
                current_user: models.User = Depends(get_current_user)):
+    centre = None
+    if sort == "nearest" or lat is not None or lng is not None:
+        centre = resolve_centre(db, current_user, lat, lng)
     # First page of the feed is the hot read; serve repeats from
     # the TTL cache. The key includes the viewer because the
-    # payload carries viewer-specific fields (is_mine/i_requested).
+    # payload carries viewer-specific fields (is_mine/i_requested),
+    # and the sort + coarse centre because distances/order depend
+    # on them. Coarse centre only -- exact coords never key anything.
     cache_key = None
     if offset == 0:
+        centre_key = f"{centre[0]:.2f},{centre[1]:.2f}" if centre else ""
         cache_key = (f"posts:{current_user.id}:{terms or ''}:"
-                     f"{(q or '').lower()}:{limit}")
+                     f"{(q or '').lower()}:{limit}:{sort}:{centre_key}")
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
@@ -1137,9 +1264,47 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
     if q:
         query = query.filter(models.Post.title.ilike(like_pattern(q), escape="\\"))
 
-    posts = (query.order_by(models.Post.created_at.desc(), models.Post.id.desc())
-                  .limit(limit).offset(offset).all())
-    result = posts_to_dict(posts, current_user, db)
+    distances = None
+    if centre is not None:
+        # Distance is computed in Python (haversine on coarse
+        # points), so ordering happens before pagination here:
+        # fetch the matching set, sort, then slice the page.
+        # Fine at college scale; PostGIS is the scale-up path.
+        posts = query.all()
+        owner_points = {
+            row.user_id: (row.approx_lat, row.approx_lng)
+            for row in db.query(models.UserProfile)
+                .filter(models.UserProfile.share_location.is_(True),
+                        models.UserProfile.approx_lat.isnot(None),
+                        models.UserProfile.approx_lng.isnot(None))
+                .all()
+        }
+        distances = {}
+        for post in posts:
+            point = owner_points.get(post.author_id)
+            if point is not None and post.author_id != current_user.id:
+                distances[post.author_id] = round(
+                    haversine_km(centre[0], centre[1], point[0], point[1]), 1)
+        if sort == "nearest":
+            # Nearest first; no-location owners last; newest breaks
+            # ties so the order is stable between pages.
+            posts.sort(key=lambda post: (
+                distances.get(post.author_id) is None,
+                distances.get(post.author_id) or 0.0,
+                -(post.created_at.timestamp() if post.created_at else 0),
+                -post.id,
+            ))
+        else:
+            posts.sort(key=lambda post: (
+                -(post.created_at.timestamp() if post.created_at else 0),
+                -post.id,
+            ))
+        posts = posts[offset:offset + limit]
+    else:
+        posts = (query.order_by(models.Post.created_at.desc(),
+                                models.Post.id.desc())
+                      .limit(limit).offset(offset).all())
+    result = posts_to_dict(posts, current_user, db, distances=distances)
     if cache_key is not None:
         cache.set(cache_key, result, ttl=CACHE_TTL_SECONDS)
     return result
@@ -2031,6 +2196,11 @@ def profile_to_dict(user, viewer, db):
         "posts_count": posts_count,
         "lent_count": lent_count,
         "borrowed_count": borrowed_count,
+        # Location sharing: state visible so the owner can manage
+        # it; coordinates only ever on your own profile.
+        **(location_to_dict(profile) if is_me else {
+            "share_location": False, "approx_lat": None,
+            "approx_lng": None, "location_updated_at": None}),
     }
 
 
@@ -2092,6 +2262,121 @@ def update_avatar(data: schemas.AvatarUpdate,
     db.commit()
     invalidate_feed_cache()   # author photo on cards changed
     return {"avatar": avatar}
+
+
+@app.get("/me/location", response_model=schemas.LocationOut)
+def get_my_location(db: Session = Depends(get_db),
+                    current_user: models.User = Depends(get_current_user)):
+    """Your own location-sharing state (coarse point only)."""
+    return location_to_dict(db.get(models.UserProfile, current_user.id))
+
+
+@app.put("/me/location", response_model=schemas.LocationOut)
+def update_my_location(data: schemas.LocationUpdate,
+                       db: Session = Depends(get_db),
+                       current_user: models.User = Depends(get_current_user)):
+    """Turn approximate-location sharing on or off.
+
+    On: the supplied coordinates are coarsened to a ~1 km grid
+    before storage -- the exact point never reaches the database.
+    Off: stored coordinates are deleted, not just hidden.
+    """
+    check_location_rate(current_user.id)
+    profile = db.get(models.UserProfile, current_user.id)
+    if not profile:
+        profile = models.UserProfile(user_id=current_user.id)
+        db.add(profile)
+    if not data.share:
+        profile.share_location = False
+        profile.approx_lat = None
+        profile.approx_lng = None
+        profile.location_updated_at = None
+    else:
+        lat, lng = coarse_point(data.lat, data.lng)
+        profile.share_location = True
+        profile.approx_lat = lat
+        profile.approx_lng = lng
+        profile.location_updated_at = datetime.now(timezone.utc)
+    db.commit()
+    invalidate_feed_cache()   # distances/order on cards may change
+    return location_to_dict(profile)
+
+
+@app.get("/nearby", response_model=list[schemas.NearbyUserOut])
+def nearby_users(lat: float | None = Query(None, ge=-90, le=90),
+                 lng: float | None = Query(None, ge=-180, le=180),
+                 radius_km: float = Query(10, gt=0, le=50),
+                 limit: int = Query(50, ge=1, le=100),
+                 db: Session = Depends(get_db),
+                 current_user: models.User = Depends(get_current_user)):
+    """Opted-in users near a point, nearest first.
+
+    The centre is the caller's coordinates (coarsened, not
+    stored) or their saved point. Only users who turned sharing
+    on appear, with coarse coordinates and approximate distance;
+    the caller never sees themselves.
+    """
+    centre_lat, centre_lng = resolve_centre(db, current_user, lat, lng)
+    # Bounding-box prefilter so haversine runs on candidates,
+    # not the whole table. 1 degree of latitude ~= 111 km;
+    # longitude degrees shrink towards the poles.
+    lat_span = radius_km / 111.0
+    lng_span = radius_km / max(1.0, 111.0 * math.cos(math.radians(centre_lat)))
+    rows = (db.query(models.UserProfile, models.User)
+              .join(models.User,
+                    models.User.id == models.UserProfile.user_id)
+              .filter(models.UserProfile.share_location.is_(True),
+                      models.UserProfile.approx_lat.isnot(None),
+                      models.UserProfile.approx_lng.isnot(None),
+                      models.UserProfile.user_id != current_user.id,
+                      models.UserProfile.approx_lat.between(
+                          centre_lat - lat_span, centre_lat + lat_span),
+                      models.UserProfile.approx_lng.between(
+                          centre_lng - lng_span, centre_lng + lng_span))
+              .all())
+    found = []
+    for profile, user in rows:
+        distance = haversine_km(centre_lat, centre_lng,
+                                profile.approx_lat, profile.approx_lng)
+        if distance <= radius_km:
+            found.append((distance, profile, user))
+    found.sort(key=lambda entry: (entry[0], entry[2].name))
+    found = found[:limit]
+
+    # Their open public items: count + up to 3 samples each, in
+    # one query for the whole page.
+    user_ids = [user.id for _, _, user in found]
+    items_by_user = {}
+    counts = {}
+    if user_ids:
+        item_rows = (db.query(models.Post)
+                       .options(defer(models.Post.image))
+                       .filter(models.Post.author_id.in_(user_ids),
+                               models.Post.community_id.is_(None),
+                               models.Post.status == "open")
+                       .order_by(models.Post.created_at.desc(),
+                                 models.Post.id.desc())
+                       .all())
+        for post in item_rows:
+            counts[post.author_id] = counts.get(post.author_id, 0) + 1
+            bucket = items_by_user.setdefault(post.author_id, [])
+            if len(bucket) < 3:
+                bucket.append({
+                    "id": post.id, "title": post.title,
+                    "terms": post.terms,
+                    "price": float(post.price) if post.price is not None else None,
+                    "image_thumb": post.image_thumb,
+                })
+    return [{
+        "user_id": user.id,
+        "name": user.name,
+        "avatar": profile.avatar,
+        "approx_lat": profile.approx_lat,
+        "approx_lng": profile.approx_lng,
+        "distance_km": round(distance, 1),
+        "open_item_count": counts.get(user.id, 0),
+        "items": items_by_user.get(user.id, []),
+    } for distance, profile, user in found]
 
 
 @app.get("/users/{user_id}/posts", response_model=list[schemas.PostOut])
