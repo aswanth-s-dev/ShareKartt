@@ -1990,7 +1990,7 @@ if (feed) {
     let searchTimer = null;
     const PAGE_SIZE = 50;
     let feedHasMore = false;   // a full page came back: older items exist
-    let feedSort = "newest";   // newest | nearest | trusted
+    let feedSort = "newest";   // see SORT_OPTIONS below
     let myPoint = null;        // coarse {lat, lng} once known
 
     /* ----- small helpers ----- */
@@ -2011,31 +2011,66 @@ if (feed) {
 
     /* ----- the "new post" form and the message line (built here, no HTML edits needed) ----- */
 
-    // Sort control, integrated with the feed header controls:
-    // one segmented choice -- Newest (clock), Nearest (map pin,
-    // approximate owner distance), Trusted (shield, owner trust
-    // score). Location itself lives on profiles, not a map page.
-    feed.insertAdjacentHTML(
-        "beforebegin",
-        '<div class="feed-toolbar">' +
-            '<div class="sort-control" role="group" aria-label="Sort items">' +
-                '<span class="sort-label" id="sortLabel">Sort</span>' +
-                '<div class="segmented" role="group" aria-labelledby="sortLabel">' +
-                    '<button type="button" class="segment active" id="sortNewest" ' +
-                        'data-sort="newest" aria-pressed="true">' +
-                        '<i data-lucide="clock"></i><span>Newest</span></button>' +
-                    '<button type="button" class="segment" id="sortNearest" ' +
-                        'data-sort="nearest" aria-pressed="false">' +
-                        '<i data-lucide="map-pin"></i><span>Nearest</span></button>' +
-                    '<button type="button" class="segment" id="sortTrusted" ' +
-                        'data-sort="trusted" aria-pressed="false" ' +
-                        'aria-label="Sort by most trusted owner">' +
-                        '<i data-lucide="shield-check"></i><span>Trusted</span></button>' +
-                '</div>' +
-            '</div>' +
-        '</div>' +
-        '<p class="note sort-status" id="nearestStatus" role="status" hidden></p>');
+    // Sort, Flipkart/Amazon style: a Sort button sitting in the
+    // same row as the All/Lend/Rent/Giveaway filter tabs (the
+    // tabs stay filters, never sort options). Tapping Sort opens
+    // a bottom sheet on phones, a dropdown on desktop, listing
+    // the sort orders as radio options. The button always shows
+    // the active sort, and stays pinned while chips scroll.
+    const SORT_OPTIONS = [
+        { key: "newest", label: "Newest", short: "Newest",
+          icon: "clock", desc: "Recently shared first" },
+        { key: "nearest", label: "Nearest", short: "Nearest",
+          icon: "map-pin", desc: "Closest owners first" },
+        { key: "trusted", label: "Most trusted", short: "Trusted",
+          icon: "shield-check",
+          desc: "Highest owner trust score first" },
+        { key: "price_asc", label: "Price: Low to High",
+          short: "Price \u2191", icon: "arrow-up-narrow-wide",
+          desc: "Free items first" },
+        { key: "price_desc", label: "Price: High to Low",
+          short: "Price \u2193", icon: "arrow-down-wide-narrow",
+          desc: "Priciest rentals first" }
+    ];
 
+    const filtersNav = document.querySelector(".filters");
+    const filterSortRow = document.createElement("div");
+    filterSortRow.className = "filter-sort-row";
+    filtersNav.parentNode.insertBefore(filterSortRow, filtersNav);
+    filterSortRow.appendChild(filtersNav);
+    filterSortRow.insertAdjacentHTML(
+        "beforeend",
+        '<button type="button" class="sort-button" id="sortButton" ' +
+            'aria-haspopup="dialog" aria-expanded="false" ' +
+            'aria-label="Sort items">' +
+            '<i data-lucide="arrow-up-down"></i>' +
+            '<span class="sort-button-label">Sort</span>' +
+            '<span class="sort-current" id="sortCurrent">Newest</span>' +
+            '<i data-lucide="chevron-down" class="sort-chevron"></i>' +
+        '</button>' +
+        '<div class="sort-backdrop" id="sortBackdrop" hidden></div>' +
+        '<div class="sort-sheet" id="sortSheet" role="dialog" ' +
+            'aria-modal="true" aria-label="Sort items" hidden>' +
+            '<div class="sort-sheet-handle" aria-hidden="true"></div>' +
+            '<h2 class="sort-sheet-title">Sort by</h2>' +
+            '<div class="sort-options" role="radiogroup" ' +
+                'aria-label="Sort order">' +
+            SORT_OPTIONS.map(function (option) {
+                return '<button type="button" class="sort-option" ' +
+                    'role="radio" aria-checked="false" ' +
+                    'data-sort-option="' + option.key + '">' +
+                    '<i data-lucide="' + option.icon + '"></i>' +
+                    '<span class="sort-option-text">' +
+                        '<span class="sort-option-label">' +
+                            option.label + '</span>' +
+                        '<span class="sort-option-desc">' +
+                            option.desc + '</span>' +
+                    '</span>' +
+                    '<i data-lucide="check" class="sort-check"></i>' +
+                '</button>';
+            }).join("") +
+            '</div>' +
+        '</div>');
     feed.insertAdjacentHTML(
         "beforebegin",
         '<p id="homeNotice" class="community-notice" role="status" hidden></p>' +
@@ -2308,26 +2343,62 @@ if (feed) {
         return posts.find(function (p) { return p.id === id; });
     });
 
-    // Sort: Newest | Nearest | Trusted. "Nearest" uses the
-    // saved coarse point if sharing is on, otherwise asks the
-    // browser (this tap is the permission moment). "Trusted"
-    // orders by the owner's trust score. Nothing is stored by
-    // sorting alone; only the sort choice is remembered.
-    const sortButtons = {
-        newest: document.getElementById("sortNewest"),
-        nearest: document.getElementById("sortNearest"),
-        trusted: document.getElementById("sortTrusted")
-    };
-    const sortNearestBtn = sortButtons.nearest;
-    const nearestStatus = document.getElementById("nearestStatus");
+    // Sort sheet logic. "Nearest" uses the saved coarse point
+    // if sharing is on, otherwise asks the browser (choosing it
+    // is the permission moment). Nothing is stored by sorting
+    // alone; only the sort choice is remembered.
+    const sortButton = document.getElementById("sortButton");
+    // Re-queried in paintSort: setBusy rewrites the button's
+    // innerHTML while locating, detaching the old span.
+    let sortCurrent = document.getElementById("sortCurrent");
+    const sortSheet = document.getElementById("sortSheet");
+    const sortBackdrop = document.getElementById("sortBackdrop");
+    const sortOptionButtons = sortSheet.querySelectorAll(
+        "[data-sort-option]");
 
     function paintSort() {
-        Object.keys(sortButtons).forEach(function (key) {
-            const active = feedSort === key;
-            sortButtons[key].classList.toggle("active", active);
-            sortButtons[key].setAttribute("aria-pressed", String(active));
+        const active = SORT_OPTIONS.find(function (option) {
+            return option.key === feedSort;
+        }) || SORT_OPTIONS[0];
+        sortCurrent = document.getElementById("sortCurrent");
+        if (sortCurrent) { sortCurrent.textContent = active.short; }
+        sortButton.setAttribute(
+            "aria-label", "Sort items, currently " + active.label);
+        sortOptionButtons.forEach(function (button) {
+            const isActive = button.dataset.sortOption === feedSort;
+            button.classList.toggle("active", isActive);
+            button.setAttribute("aria-checked", String(isActive));
         });
     }
+
+    function openSortSheet() {
+        sortBackdrop.hidden = false;
+        sortSheet.hidden = false;
+        sortButton.setAttribute("aria-expanded", "true");
+        document.body.classList.add("modal-open");
+        renderIcons();
+        const selected = sortSheet.querySelector(
+            '[data-sort-option="' + feedSort + '"]');
+        if (selected) { selected.focus(); }
+    }
+
+    function closeSortSheet() {
+        if (sortSheet.hidden) { return; }
+        sortBackdrop.hidden = true;
+        sortSheet.hidden = true;
+        sortButton.setAttribute("aria-expanded", "false");
+        document.body.classList.remove("modal-open");
+        sortButton.focus();
+    }
+
+    sortButton.addEventListener("click", function () {
+        if (sortSheet.hidden) { openSortSheet(); }
+        else { closeSortSheet(); }
+    });
+    sortBackdrop.addEventListener("click", closeSortSheet);
+    document.addEventListener("keydown", function (event) {
+        if (event.key === "Escape") { closeSortSheet(); }
+    });
 
     function rememberSort() {
         try {
@@ -2335,17 +2406,11 @@ if (feed) {
         } catch (error) { /* private mode: choice lasts the visit */ }
     }
 
-    function chooseSort(sort, statusHtml) {
+    function chooseSort(sort) {
         feedSort = sort;
         paintSort();
         rememberSort();
-        setSortStatus(statusHtml || "");
         refreshFeed();
-    }
-
-    function setSortStatus(html) {
-        nearestStatus.innerHTML = html || "";
-        nearestStatus.hidden = !html;
     }
 
     async function savedPoint() {
@@ -2357,68 +2422,54 @@ if (feed) {
             : null;
     }
 
-    sortButtons.newest.addEventListener("click", function () {
-        if (feedSort !== "newest") { chooseSort("newest"); }
+    sortOptionButtons.forEach(function (button) {
+        button.addEventListener("click", async function () {
+            const sort = button.dataset.sortOption;
+            closeSortSheet();
+            if (sort === feedSort) { return; }
+            if (sort !== "nearest") { chooseSort(sort); return; }
+            const restore = setBusy(sortButton, "Locating\u2026");
+            try {
+                if (!myPoint) { myPoint = await savedPoint(); }
+                if (!myPoint) { myPoint = await browserLocation(); }
+                chooseSort("nearest");
+            } catch (error) {
+                toast(error.message +
+                    " Add your area in your profile, or allow " +
+                    "location permission and choose Nearest again.",
+                    "error");
+            } finally {
+                restore();
+                paintSort();
+            }
+        });
     });
 
-    sortButtons.trusted.addEventListener("click", function () {
-        if (feedSort !== "trusted") {
-            chooseSort("trusted",
-                "Sorted by owner trust score, earned from " +
-                "completed shares and on-time returns.");
-        }
-    });
-
-    sortNearestBtn.addEventListener("click", async function () {
-        if (feedSort === "nearest") { return; }
-        const restore = setBusy(sortNearestBtn, "Locating\u2026");
-        try {
-            if (!myPoint) { myPoint = await savedPoint(); }
-            if (!myPoint) { myPoint = await browserLocation(); }
-            chooseSort("nearest",
-                "Sorted by approximate distance. Owners who do not " +
-                "share their area appear last.");
-        } catch (error) {
-            toast(error.message, "error");
-            setSortStatus(
-                'No location yet. Add your area in ' +
-                '<a href="profile.html">your profile</a>, or allow ' +
-                'location permission and tap Nearest again.');
-        } finally {
-            restore();
-            paintSort();
-        }
-    });
-
-    // Restore last visit's sort choice. Trusted restores
-    // directly; Nearest only from a saved sharing point --
-    // never prompt for location on page load; without a saved
-    // point the feed stays Newest and one tap on Nearest asks.
+    // Restore last visit's sort choice. Price/trusted/newest
+    // restore directly; Nearest only from a saved sharing
+    // point -- never prompt for location on page load; without
+    // a saved point the feed stays Newest and choosing Nearest
+    // in the sheet asks.
+    paintSort();
     let wantedSort = "newest";
     try {
         const saved = localStorage.getItem("sharekart_feed_sort");
-        if (saved === "nearest" || saved === "trusted") {
+        if (SORT_OPTIONS.some(function (o) { return o.key === saved; })) {
             wantedSort = saved;
         }
     } catch (error) { /* ignore */ }
     let sortReady = Promise.resolve();
-    if (wantedSort === "trusted") {
-        feedSort = "trusted";
-        paintSort();
-        setSortStatus(
-            "Sorted by owner trust score, earned from " +
-            "completed shares and on-time returns.");
-    } else if (wantedSort === "nearest") {
+    if (wantedSort === "nearest") {
         sortReady = savedPoint().then(function (point) {
             if (point) {
                 myPoint = point;
                 feedSort = "nearest";
                 paintSort();
-                setSortStatus(
-                    "Sorted by approximate distance. Owners who do " +
-                    "not share their area appear last.");
             }
         });
+    } else if (wantedSort !== "newest") {
+        feedSort = wantedSort;
+        paintSort();
     }
 
     filterButtons.forEach(function (button) {

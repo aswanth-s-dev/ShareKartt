@@ -1441,9 +1441,13 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
                # and never stored; without it, the caller's saved
                # point is used, and with neither it is a 422.
                # sort=trusted orders by the owner's trust score,
-               # newest breaking ties.
-               sort: str = Query("newest",
-                                 pattern="^(newest|nearest|trusted)$"),
+               # newest breaking ties. sort=price_asc/price_desc
+               # order by rent price per day; lend/giveaway posts
+               # have no price and count as free (0), so they lead
+               # price_asc and trail price_desc.
+               sort: str = Query(
+                   "newest",
+                   pattern="^(newest|nearest|trusted|price_asc|price_desc)$"),
                lat: float | None = Query(None, ge=-90, le=90),
                lng: float | None = Query(None, ge=-180, le=180),
                # Pagination: ?limit=20&offset=40 returns items 41-60.
@@ -1489,7 +1493,7 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
         query = query.filter(models.Post.title.ilike(like_pattern(q), escape="\\"))
 
     distances = None
-    if centre is not None or sort == "trusted":
+    if centre is not None or sort in ("trusted", "price_asc", "price_desc"):
         # Distance (haversine on coarse points) and trust scores
         # are computed in Python, so ordering happens before
         # pagination here: fetch the matching set, sort, then
@@ -1518,6 +1522,14 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
             posts.sort(key=lambda post: (
                 distances.get(post.author_id) is None,
                 distances.get(post.author_id) or 0.0,
+                -(post.created_at.timestamp() if post.created_at else 0),
+                -post.id,
+            ))
+        elif sort in ("price_asc", "price_desc"):
+            # Free (no price) counts as 0; newest breaks ties.
+            sign = 1 if sort == "price_asc" else -1
+            posts.sort(key=lambda post: (
+                sign * float(post.price or 0),
                 -(post.created_at.timestamp() if post.created_at else 0),
                 -post.id,
             ))

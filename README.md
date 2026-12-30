@@ -267,10 +267,15 @@ header with the record behind it ("35 trust points · 4 completed
 shares · 100% on-time returns"). Payloads carry
 `author_trust_points`/`author_trust_level` on posts and
 `trust_points`/`trust_level`/`completed_count`/`on_time_rate` on
-profiles. The feed sort is one segmented control — **Newest**
-(clock) | **Nearest** (map pin) | **Trusted** (shield,
-`GET /posts?sort=trusted`, owner score descending, newest breaking
-ties) — and the choice persists across visits. Scores are computed
+profiles. The feed sort is a Flipkart/Amazon-style **Sort** button sitting
+in the same row as the All/Lend/Rent/Giveaway filter tabs (the
+tabs stay filters, never sort options); it opens a bottom sheet
+on phones / dropdown on desktop with radio options — **Newest**,
+**Nearest**, **Most trusted** (`GET /posts?sort=trusted`, owner
+score descending, newest breaking ties), **Price: Low to High**
+and **Price: High to Low** (`sort=price_asc|price_desc`; lend and
+giveaway posts have no price and count as free). The button shows
+the active sort and the choice persists across visits. Scores are computed
 in a constant number of grouped queries per page (no N+1); at real
 scale this becomes a materialised score updated on transaction
 completion, with the same formula.
@@ -439,7 +444,7 @@ token; cookie-authenticated mutations also need the
 | Area        | Endpoints |
 | ----------- | --------- |
 | Health      | `GET /healthz`, `GET /db-check` |
-| Posts       | `POST /posts`, `GET /posts?terms=&q=&sort=newest\|nearest\|trusted`, `GET /posts/{id}/image`, `DELETE /posts/{id}` |
+| Posts       | `POST /posts`, `GET /posts?terms=&q=&sort=newest\|nearest\|trusted\|price_asc\|price_desc`, `GET /posts/{id}/image`, `DELETE /posts/{id}` |
 | Communities | `POST/GET /communities`, `POST /communities/{id}/join`, `GET/PATCH /communities/{id}/requests`, `POST/GET /communities/{id}/posts`, `GET /communities/{id}/members` |
 | Requests    | `POST /posts/{id}/requests` (`requested_duration_days`), `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel\|mark_returned\|confirm_return\|request_extension\|approve_extension\|decline_extension\|cancel_extension", "duration_days": 7, "extension_days": 3}` |
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
