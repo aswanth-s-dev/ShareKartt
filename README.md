@@ -179,7 +179,10 @@ separate things, both user-controlled:
   `author_location_label` on post payloads, and escaped wherever it
   is rendered. It shows with a pin icon on the public profile, on
   item cards (home, community, profile) and in the item detail
-  sheet. Empty means nothing is shown — no clutter. Clearing the
+  sheet. On someone else's profile header the label is joined by
+  "~X km away" when both viewer and owner opted into distance
+  sharing (`distance_km` on the profile payload, null otherwise;
+  the owner's coordinates are never returned). Empty means nothing is shown — no clutter. Clearing the
   field removes it; omitting it from `PATCH /me/profile` leaves it
   unchanged.
 - **Approximate point (opt-in, for distance).** "Use my current

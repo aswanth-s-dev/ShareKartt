@@ -284,6 +284,10 @@ class ProfileOut(BaseModel):
     # Same value as `location`, named for what it is: the
     # public area/city label the user chose to show.
     location_label: Optional[str] = None
+    # Approximate distance from the viewer, only on someone
+    # else's profile when both opted into distance sharing.
+    # Null otherwise; coordinates are never exposed.
+    distance_km: Optional[float] = None
     member_since: datetime
     is_me: bool
     email: Optional[str] = None      # only filled in on your own profile

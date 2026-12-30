@@ -2294,6 +2294,21 @@ def profile_to_dict(user, viewer, db):
     ).count()
 
     is_me = user.id == viewer.id
+
+    # OLX-style seller distance on someone else's profile:
+    # only when BOTH sides opted into approximate sharing.
+    # Computed from the coarse points; the other user's
+    # coordinates themselves are never returned.
+    distance_km = None
+    if (not is_me and profile and profile.share_location
+            and profile.approx_lat is not None
+            and profile.approx_lng is not None):
+        viewer_point = saved_point(db, viewer.id)
+        if viewer_point is not None:
+            distance_km = round(haversine_km(
+                viewer_point[0], viewer_point[1],
+                profile.approx_lat, profile.approx_lng), 1)
+
     return {
         "id": user.id,
         "name": user.name,
@@ -2301,6 +2316,7 @@ def profile_to_dict(user, viewer, db):
         "bio": profile.bio if profile else None,
         "location": profile.location if profile else None,
         "location_label": profile.location if profile else None,
+        "distance_km": distance_km,
         "member_since": user.created_at,
         "is_me": is_me,
         "email": user.email if is_me else None,

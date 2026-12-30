@@ -273,3 +273,49 @@ def test_cards_carry_author_location_label(client):
     mine = client.get(f"/users/{me_id}/posts", headers=other).json()
     assert all(p["author_location_label"] == "Naduvannur, Kozhikode"
                for p in mine)
+
+
+def test_profile_distance_when_both_share(client):
+    me_id, me = make_user(client, "Me", "me@example.com")
+    share(client, me, ME)
+    near_id, near = make_user(client, "Near", "near@example.com")
+    share(client, near, NEAR)
+    client.patch("/me/profile", headers=near, json={
+        "name": "Near", "location_label": "Naduvannur, Kozhikode"})
+
+    seen = client.get(f"/users/{near_id}", headers=me).json()
+    assert seen["location_label"] == "Naduvannur, Kozhikode"
+    assert seen["distance_km"] is not None
+    assert 1.0 < seen["distance_km"] < 2.5     # ~1.6 km on the grid
+    # Distance only: the other user's coordinates never leak.
+    assert seen["approx_lat"] is None and seen["approx_lng"] is None
+    assert seen["share_location"] is False
+
+    # Symmetric: Near viewing Me gets the same distance.
+    back = client.get(f"/users/{me_id}", headers=near).json()
+    assert back["distance_km"] == seen["distance_km"]
+
+    # Own profile: no distance to yourself.
+    own = client.get(f"/users/{me_id}", headers=me).json()
+    assert own["distance_km"] is None
+
+
+def test_profile_distance_null_cases(client):
+    me_id, me = make_user(client, "Me", "me@example.com")
+    near_id, near = make_user(client, "Near", "near@example.com")
+    share(client, near, NEAR)
+
+    # Viewer has no saved point: label still public, distance null.
+    seen = client.get(f"/users/{near_id}", headers=me).json()
+    assert seen["distance_km"] is None
+
+    # Viewer shares, owner stops sharing: distance null again,
+    # and the label (independent) still shows.
+    share(client, me, ME)
+    client.patch("/me/profile", headers=near, json={
+        "name": "Near", "location_label": "Calicut"})
+    client.put("/me/location", headers=near, json={"share": False})
+    seen = client.get(f"/users/{near_id}", headers=me).json()
+    assert seen["distance_km"] is None
+    assert seen["location_label"] == "Calicut"
+    assert seen["approx_lat"] is None and seen["approx_lng"] is None

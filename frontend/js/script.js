@@ -4038,9 +4038,14 @@ if (profileApp) {
         const details = ["Member since " +
                          escapeHtml(formatDate(p.member_since))];
         const label = p.location_label || p.location;
-        const locationLine = label
+        const distance = p.is_me ? null : formatDistance(p.distance_km);
+        const locationLine = (label || distance)
             ? '<p class="profile-location"><i data-lucide="map-pin"></i>' +
-              '<span>' + escapeHtml(label) + '</span></p>'
+              (label ? '<span>' + escapeHtml(label) + '</span>' : '') +
+              (label && distance ? '<span>&middot;</span>' : '') +
+              (distance ? '<span class="distance-badge">' +
+                          escapeHtml(distance) + '</span>' : '') +
+              '</p>'
             : (p.is_me
                 ? '<p class="profile-location muted">' +
                   '<i data-lucide="map-pin"></i><span>Add your area ' +
