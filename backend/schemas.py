@@ -279,6 +279,9 @@ class ProfileOut(BaseModel):
     # Google, so the UI can explain password sign-in / offer to
     # set a password. Never revealed about other users.
     uses_google: bool = False
+    # True only on your own profile when a usable password is set,
+    # so the UI can say "set a password" vs "change password".
+    has_password: bool = False
     posts_count: int
     lent_count: int
     borrowed_count: int

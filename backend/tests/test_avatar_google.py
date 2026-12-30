@@ -185,13 +185,14 @@ def test_google_existing_user_links_by_verified_email(client, monkeypatch):
     assert me["id"] == user_id
     assert me["name"] == "Existing"  # Google name does not overwrite
 
-    # First Google link invalidates the pre-existing password: it was
-    # set by whoever registered first, and registration does not
-    # verify email, so it may belong to a squatter. Google (which just
-    # proved email ownership) is now the way into this account.
+    # First Google link KEEPS the pre-existing password: both
+    # sign-in methods work, like regular websites. (Trade-off:
+    # registration does not verify email, so a squatter who
+    # pre-registered the address would keep access -- email
+    # verification at signup is the future fix, see README.)
     login = client.post("/auth/login", json={
         "email": "existing@example.com", "password": "test-password-123"})
-    assert login.status_code == 401
+    assert login.status_code == 200
     again = client.post("/auth/google", json={"credential": "fake"})
     assert again.status_code == 200
 

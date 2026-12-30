@@ -231,17 +231,23 @@ gives the browser an ID token, the browser sends it to
 `POST /auth/google`, and the server verifies the signature, audience
 (our client ID), issuer and expiry with the `google-auth` library
 before trusting the verified email. A verified email matching an
-existing account signs into that account; on that first link the old
-password is invalidated and Google's subject id (`google_sub`) is
-recorded, because registration does not verify email and the password
-may belong to someone who pre-registered the address. A new email
-creates an account with no usable password and the Google profile
-picture as its avatar. Manual login on such an account says so
-("This account uses Google sign-in…") instead of a generic
-"invalid password", and the owner can restore email/password
-sign-in any time: sign in with Google, then set a password in
-Profile → Password sign-in (`POST /me/password`, session-authenticated,
-rate-limited). After that, either sign-in method works.
+existing account signs into that account and records Google's
+subject id (`google_sub`) on first link — and, like regular
+websites, the existing password keeps working, so both sign-in
+methods work on the same account. Honest trade-off: registration
+does not verify email, so if someone pre-registered an address
+that is not theirs, their password still works after the real
+owner links Google. Regular sites prevent that with email
+verification at signup; that is future work here, and this
+usability-first behaviour was a deliberate choice. A new email
+creates an account with no usable password (`has_password` false)
+and the Google profile picture as its avatar. Manual login on
+such an account says so ("This account uses Google sign-in…")
+instead of a generic "invalid password", and the owner can add
+email/password sign-in any time: sign in with Google, then set a
+password in Profile → Password sign-in (`POST /me/password`,
+session-authenticated, rate-limited). After that, either sign-in
+method works.
 
 ## Tests
 
@@ -272,7 +278,11 @@ Two Render services, described in `render.yaml`:
 - **Database changes:** `create_all()` creates missing tables but never
   alters existing ones. The `ensure_*` helpers in `main.py` run at
   startup and add newer columns (`borrow_requests` tracking fields,
-  `posts` image fields, `users.google_sub`) with
+  `posts` image fields, `users.google_sub`, `users.has_password` —
+  backfilled as `google_sub IS NULL`, so Google-linked accounts
+  conservatively start as "no password"; anyone who had set one
+  after linking under the old policy is mislabelled until they set
+  it again, though the password itself keeps working) with
   `ADD COLUMN IF NOT EXISTS`, and widen `total_price` to
   `NUMERIC(12, 2)` once (PostgreSQL only, safe to re-run, no data
   loss). Future schema changes should follow the same pattern or move

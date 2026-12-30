@@ -55,6 +55,7 @@ _ADDED_COLUMNS = {
     },
     "users": {
         "google_sub": "VARCHAR(255)",
+        "has_password": "BOOLEAN",
     },
     "user_profiles": {
         "share_location": "BOOLEAN DEFAULT FALSE",
@@ -108,6 +109,21 @@ def ensure_schema():
                     conn.execute(text(
                         f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"
                     ))
+        if ("users", "has_password") not in existing:
+            # Backfill the new flag from the only signal available:
+            # accounts never linked to Google registered with a real
+            # password; Google-linked ones may be Google-created or
+            # have had their password invalidated by the old linking
+            # policy, so conservatively mark them as having none.
+            # Limitation: someone who set a password via the profile
+            # after linking (before this column existed) is marked
+            # False -- their password still works, only the login
+            # hint/profile wording is off until they set it again
+            # (POST /me/password flips the flag to True).
+            conn.execute(text(
+                "UPDATE users SET has_password = (google_sub IS NULL) "
+                "WHERE has_password IS NULL"
+            ))
         for table, column, precision in rows:
             if (table, column) == ("borrow_requests", "total_price") \
                     and precision is not None and precision < 12:
@@ -639,6 +655,7 @@ def register(user: schemas.UserCreate, request: Request,
         name=user.name.strip(),
         email=email,
         password_hash=security.hash_password(user.password),
+        has_password=True,
     )
     db.add(new_user)
     try:
@@ -667,15 +684,17 @@ def login(data: schemas.LoginRequest, request: Request,
         security.verify_password(data.password, security.DUMMY_HASH)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not security.verify_password(data.password, user.password_hash):
-        if user.google_sub:
-            # Google-created accounts have no usable password, and
-            # first Google linking invalidates any pre-existing one
-            # (registration does not verify email, so that password
-            # may belong to a squatter). A generic "invalid" here
-            # left the real owner thinking manual login was broken.
-            # The verify above already ran, so timing matches the
-            # wrong-password path; the trade-off is that this
-            # confirms the email has a Google-linked account.
+        if user.google_sub and not user.has_password:
+            # Google-created accounts have no usable password until
+            # the owner sets one in their profile. A generic
+            # "invalid" here left the real owner thinking manual
+            # login was broken. Accounts that registered with a
+            # password keep it when Google is linked (both methods
+            # work, like regular websites), so a wrong password on
+            # those stays generic below. The verify above already
+            # ran, so timing matches the wrong-password path; the
+            # trade-off is that this confirms the email has a
+            # Google-created account.
             raise HTTPException(
                 status_code=401,
                 detail="This account uses Google sign-in. Continue "
@@ -779,28 +798,30 @@ def google_login(data: schemas.GoogleAuthRequest, request: Request,
         raise HTTPException(status_code=401,
                             detail="This account is linked to a different Google account")
     if user and not user.google_sub:
-        # First Google link to an existing (password) account. Email
-        # ownership is now proven by Google, but the password was set
-        # by whoever registered first -- and registration does not
-        # verify email, so it may be a squatter who pre-registered
-        # this address. Invalidate that password and record the
-        # Google subject id; from now on Google sign-in is the way in
-        # (the legitimate owner just proved they control the email).
+        # First Google link to an existing (password) account: record
+        # the Google subject id and KEEP the existing password, so
+        # both sign-in methods work from now on, like regular
+        # websites. Trade-off, chosen deliberately: registration
+        # does not verify email, so if someone pre-registered this
+        # address, their password keeps working after linking.
+        # Regular sites avoid that with email verification at
+        # signup, which is future work here (see README).
         user.google_sub = google_sub
-        user.password_hash = security.hash_password(secrets.token_hex(32))
         db.commit()
     if not user:
-        # First Google sign-in: create the account. password_hash is
-        # NOT NULL, so store the hash of a long random secret nobody
-        # knows -- the account simply has no usable password, and
-        # password login can never match it. (Linking an existing
-        # password account is handled above: the old password is
-        # invalidated, because it may belong to a squatter.)
+        # First Google sign-in: create the account. There is no
+        # password to keep, and we cannot invent one the user knows:
+        # password_hash is NOT NULL, so store the hash of a long
+        # random secret nobody knows and mark has_password False.
+        # The owner can set a real password in their profile, after
+        # which manual login works too. (Linking an existing
+        # password account is handled above: its password is kept.)
         user = models.User(
             name=(claims.get("name") or email.split("@")[0])[:100],
             email=email,
             password_hash=security.hash_password(secrets.token_hex(32)),
             google_sub=google_sub,
+            has_password=False,
         )
         db.add(user)
         try:
@@ -813,17 +834,15 @@ def google_login(data: schemas.GoogleAuthRequest, request: Request,
                 raise HTTPException(status_code=409,
                                     detail="Account already exists; try again")
             # A registration for this email raced the Google create
-            # and won. Apply the same first-link rule as above: the
-            # password may be a squatter's, so invalidate it and bind
-            # the Google subject instead of signing into it as-is.
+            # and won. Apply the same first-link rule as above: bind
+            # the Google subject and keep the registered password,
+            # so both sign-in methods work.
             if user.google_sub and user.google_sub != google_sub:
                 raise HTTPException(
                     status_code=401,
                     detail="This account is linked to a different Google account")
             if not user.google_sub:
                 user.google_sub = google_sub
-                user.password_hash = security.hash_password(
-                    secrets.token_hex(32))
                 db.commit()
         db.refresh(user)
 
@@ -1383,10 +1402,11 @@ def set_password(data: schemas.PasswordSet,
                  current_user: models.User = Depends(get_current_user)):
     """Set/change your password while signed in.
 
-    Google-created accounts start with no usable password and
-    first Google linking invalidates any pre-existing one, so
-    this is the path back to manual email/password sign-in:
+    Google-created accounts start with no usable password, so
+    this is how their owner adds manual email/password sign-in:
     sign in with Google, set a password here, then either works.
+    Accounts that registered with a password keep it when Google
+    is linked; here they can simply change it.
     The current session (cookie or Bearer, CSRF-checked by
     get_current_user) is the proof of identity -- there is no
     email reset flow to lean on instead.
@@ -1396,6 +1416,7 @@ def set_password(data: schemas.PasswordSet,
         raise HTTPException(status_code=422,
                             detail="Passwords do not match")
     current_user.password_hash = security.hash_password(data.password)
+    current_user.has_password = True
     db.commit()
     return {"detail": "Password set. You can now sign in with "
                       "your email and password."}
@@ -2255,6 +2276,7 @@ def profile_to_dict(user, viewer, db):
         "is_me": is_me,
         "email": user.email if is_me else None,
         "uses_google": bool(is_me and user.google_sub),
+        "has_password": bool(is_me and user.has_password),
         "posts_count": posts_count,
         "lent_count": lent_count,
         "borrowed_count": borrowed_count,

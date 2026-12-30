@@ -1,11 +1,11 @@
 """Manual email/password sign-in, Google-linked accounts, and
 setting a password from the profile.
 
-Regression context: Aswanth reported manual login "not working"
-while Google worked. His account is Google-linked, and first
-Google linking invalidates any pre-existing password by design --
-but the generic "Invalid email or password" never said so, and
-there was no way to set a password again.
+Policy (Aswanth's call, like regular websites): linking Google to
+an account that registered with a password KEEPS that password --
+both sign-in methods work. Only Google-created accounts have no
+password until the owner sets one in their profile; manual login
+on those explains itself instead of a generic failure.
 """
 
 import main
@@ -54,18 +54,32 @@ def test_wrong_password_stays_generic_for_password_account(client):
     assert response.json()["detail"] == "Invalid email or password"
 
 
-def test_google_linked_account_gets_clear_message(client, monkeypatch):
-    # Registered with a password, then linked Google: the old
-    # password is invalidated, and manual login must say why.
+def test_google_link_keeps_existing_password(client, monkeypatch):
+    # Registered with a password, then linked Google: BOTH methods
+    # keep working, like regular websites.
     make_user(client, "Linked", "linked@example.com")
-    google_sign_in(client, monkeypatch)
+    headers = google_sign_in(client, monkeypatch)
 
+    client.cookies.clear()
     response = client.post("/auth/login", json={
         "email": "linked@example.com", "password": "test-password-123",
     })
-    assert response.status_code == 401
-    assert "Google sign-in" in response.json()["detail"]
-    assert "set a password" in response.json()["detail"]
+    assert response.status_code == 200, response.text
+    assert response.json()["access_token"]
+
+    # Wrong password on an account that HAS one stays generic --
+    # no hint that the account is Google-linked.
+    wrong = client.post("/auth/login", json={
+        "email": "linked@example.com", "password": "wrong-password",
+    })
+    assert wrong.status_code == 401
+    assert wrong.json()["detail"] == "Invalid email or password"
+
+    # Own profile reports both flags so the UI wording is accurate.
+    me = client.get("/me", headers=headers).json()
+    profile = client.get(f"/users/{me['id']}", headers=headers).json()
+    assert profile["uses_google"] is True
+    assert profile["has_password"] is True
 
 
 def test_google_created_account_gets_clear_message(client, monkeypatch):
@@ -79,13 +93,15 @@ def test_google_created_account_gets_clear_message(client, monkeypatch):
 
 
 def test_set_password_then_manual_login_works(client, monkeypatch):
-    make_user(client, "Linked", "linked@example.com")
+    # Google-created account: no password until set in the profile.
     headers = google_sign_in(client, monkeypatch)
 
-    # Profile tells the UI this is a Google account (own profile only)
+    # Profile tells the UI: Google account, no password yet
+    # (own profile only)
     me = client.get("/me", headers=headers).json()
     profile = client.get(f"/users/{me['id']}", headers=headers).json()
     assert profile["uses_google"] is True
+    assert profile["has_password"] is False
 
     response = client.post("/me/password", headers=headers, json={
         "password": "my-new-password-1",
@@ -98,6 +114,15 @@ def test_set_password_then_manual_login_works(client, monkeypatch):
         "email": "linked@example.com", "password": "my-new-password-1",
     })
     assert login.status_code == 200, login.text
+
+    # Wrong password is generic now that a password exists, and the
+    # profile flag has flipped.
+    wrong = client.post("/auth/login", json={
+        "email": "linked@example.com", "password": "wrong-password",
+    })
+    assert wrong.json()["detail"] == "Invalid email or password"
+    profile = client.get(f"/users/{me['id']}", headers=headers).json()
+    assert profile["has_password"] is True
 
     # Google sign-in still works alongside the password
     google_sign_in(client, monkeypatch)

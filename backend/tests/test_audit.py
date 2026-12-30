@@ -66,9 +66,12 @@ def test_rate_limit_uses_last_forwarded_for_entry(client):
     main.reset_auth_rate_limits()
 
 
-def test_google_link_invalidates_squatter_password_and_binds_sub(
-        client, monkeypatch):
-    # Attacker pre-registers the victim's email with their password.
+def test_google_link_keeps_password_and_binds_sub(client, monkeypatch):
+    # Policy changed at Aswanth's request (like regular websites):
+    # linking Google keeps the existing password. Known trade-off
+    # pinned here: without email verification at signup, someone
+    # who pre-registered the victim's email keeps password access
+    # after linking. Email verification is the future fix.
     make_user(client, "Squatter", "victim@gmail.com")
     claims = {"iss": "https://accounts.google.com",
               "email": "victim@gmail.com", "email_verified": True,
@@ -78,10 +81,10 @@ def test_google_link_invalidates_squatter_password_and_binds_sub(
                         lambda credential: claims)
     assert client.post("/auth/google",
                        json={"credential": "fake"}).status_code == 200
-    # Squatter's password no longer works.
+    # The pre-existing password still works alongside Google.
     assert client.post("/auth/login", json={
         "email": "victim@gmail.com",
-        "password": "test-password-123"}).status_code == 401
+        "password": "test-password-123"}).status_code == 200
     # A different Google account with the same email is rejected.
     claims["sub"] = "someone-else"
     assert client.post("/auth/google",

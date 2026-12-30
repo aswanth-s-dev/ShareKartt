@@ -3903,20 +3903,26 @@ if (profileApp) {
     }
 
 
-    // Set/change password, own profile only. Google accounts start
-    // with no usable password; this is the path back to manual
-    // email/password sign-in.
+    // Set/change password, own profile only. Google-created
+    // accounts start with no usable password; this is how they add
+    // manual email/password sign-in. Accounts that registered with
+    // a password keep it when Google is linked, so for them this
+    // is just a change-password form.
     function passwordCardHtml(p) {
         if (!p.is_me) { return ""; }
         return (
             '<section class="location-card">' +
                 '<h2 class="section-title">Password sign-in</h2>' +
-                '<p class="note">' + (p.uses_google
+                '<p class="note">' + (!p.has_password
                     ? 'Your account uses Google sign-in, so email and ' +
                       'password sign-in does not work yet. Set a ' +
                       'password here and you can use either way.'
-                    : 'Set a new password for email and password ' +
-                      'sign-in.') +
+                    : p.uses_google
+                        ? 'You can sign in with Google or with your ' +
+                          'email and password. Change your password ' +
+                          'here any time.'
+                        : 'Change your password for email and ' +
+                          'password sign-in.') +
                 '</p>' +
                 '<form id="passwordForm" novalidate>' +
                     '<label for="newPassword">New password</label>' +
@@ -3931,7 +3937,9 @@ if (profileApp) {
                         'aria-live="polite"></p>' +
                     '<div class="form-actions">' +
                         '<button type="submit" class="mini-btn primary">' +
-                            'Set password</button>' +
+                            (p.has_password ? 'Change password'
+                                            : 'Set password') +
+                            '</button>' +
                     '</div>' +
                 '</form>' +
             '</section>'

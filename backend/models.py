@@ -11,8 +11,15 @@ class User(Base):
     password_hash = Column(String(255), nullable=False)
     # Google's stable subject id, set on first Google sign-in. Matching
     # on this (not just email) stops a reassigned email inheriting an
-    # account, and marks that the password was invalidated at link time.
+    # account. Linking Google does not remove the password: like
+    # regular websites, both sign-in methods then work.
     google_sub = Column(String(255), nullable=True)
+    # Whether password_hash is a real password the user chose.
+    # Google-created accounts store the hash of a random secret
+    # nobody knows, so the hash alone cannot tell us; this flag can.
+    # Register and POST /me/password set it; Google create clears it;
+    # Google linking an existing account leaves it unchanged.
+    has_password = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 

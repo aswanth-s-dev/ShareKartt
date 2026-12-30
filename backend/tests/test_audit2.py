@@ -73,7 +73,7 @@ def test_google_token_without_sub_rejected(client, monkeypatch):
     })
     response = client.post("/auth/google", json={"credential": "x"})
     assert response.status_code == 401
-    # The password was NOT invalidated by the rejected attempt.
+    # The password still works after the rejected attempt.
     assert client.post("/auth/login", json={
         "email": "owner@example.com",
         "password": "test-password-123"}).status_code == 200
