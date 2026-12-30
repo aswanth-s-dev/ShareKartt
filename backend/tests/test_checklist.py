@@ -16,7 +16,7 @@ POST_KEYS = {
     "id", "kind", "title", "description", "terms", "price", "status",
     "created_at", "author_name", "author_avatar", "author_id", "community_id",
     "is_mine", "offer_count", "i_offered", "i_requested", "distance_km", "image_thumb",
-    "author_location_label",
+    "author_location_label", "author_trust_points", "author_trust_level",
 }
 
 
@@ -85,10 +85,12 @@ def test_post_list_query_count_is_constant(client):
 
     assert response.status_code == 200
     assert len(response.json()) == 10
-    # Auth lookup + posts-with-authors + one batched i_requested
-    # query = 3. Allow a little slack, but the old code needed
-    # 1 + 10 (authors) + 10 (i_requested) = 21 for this page.
-    assert len(statements) <= 5, statements
+    # A constant handful: auth, saved point, posts-with-authors,
+    # batched i_requested, author card info, and trust scores
+    # (starter flags + completed transactions, both grouped).
+    # The old code needed 1 + 10 (authors) + 10 (i_requested)
+    # = 21 for this page, growing with every post.
+    assert len(statements) <= 8, statements
 
 
 def test_auth_rate_limit(client, monkeypatch):

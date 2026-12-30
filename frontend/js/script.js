@@ -863,6 +863,42 @@ function locationLineHtml(post) {
         '<span>' + text + '</span></p>';
 }
 
+/* =========================
+   TRUST SCORE
+   Derived server-side from completed transactions (both
+   sides confirmed): lending, borrowing, on-time returns and
+   giveaways earn points; only the first transaction between
+   a pair counts, so friends cannot farm each other. The
+   badge shows the level; points are the detail. A new user
+   is a "New member", never low-trust.
+========================= */
+
+const TRUST_ICONS = {
+    "New member": "sprout",
+    "Trusted": "star",
+    "Highly trusted": "shield-check",
+    "Community pillar": "crown"
+};
+
+function trustBadgeHtml(points, level) {
+    const label = level || "New member";
+    const icon = TRUST_ICONS[label] || "shield-check";
+    const cls = "trust-badge trust-" +
+        label.toLowerCase().replace(/[^a-z]+/g, "-");
+    return '<span class="' + cls + '" title="' +
+        escapeHtml(label) + " \u00b7 " + Number(points || 0) +
+        ' trust points">' +
+        '<i data-lucide="' + icon + '"></i>' +
+        escapeHtml(label) + '</span>';
+}
+
+// Small badge for item cards, next to the owner's name.
+function authorTrustHtml(post) {
+    if (post.author_trust_level === undefined) { return ""; }
+    return trustBadgeHtml(post.author_trust_points,
+                          post.author_trust_level);
+}
+
 // Ask the browser for the device location (user tap only).
 // Resolves with the COARSE point; rejects with a readable reason.
 function browserLocation() {
@@ -1162,6 +1198,12 @@ function openItemDetail(post, trigger, focusRequest) {
                             (post.is_mine ? "Shared by you"
                                           : "Shared by " + escapeHtml(post.author_name)) +
                             ' · ' + escapeHtml(relativeTime(post.created_at)) + '</span></p>' +
+                        (post.author_trust_level !== undefined
+                            ? '<p class="note item-trust">' +
+                              authorTrustHtml(post) +
+                              '<span>' + Number(post.author_trust_points || 0) +
+                              ' trust points from completed shares</span></p>'
+                            : '') +
                         (post.author_location_label || formatDistance(post.distance_km)
                             ? '<p class="note item-location">' +
                               '<i data-lucide="map-pin"></i><span>' +
@@ -1948,7 +1990,7 @@ if (feed) {
     let searchTimer = null;
     const PAGE_SIZE = 50;
     let feedHasMore = false;   // a full page came back: older items exist
-    let nearestFirst = false;  // sort by approximate owner distance
+    let feedSort = "newest";   // newest | nearest | trusted
     let myPoint = null;        // coarse {lat, lng} once known
 
     /* ----- small helpers ----- */
@@ -1970,8 +2012,9 @@ if (feed) {
     /* ----- the "new post" form and the message line (built here, no HTML edits needed) ----- */
 
     // Sort control, integrated with the feed header controls:
-    // a segmented Newest | Nearest choice. Location itself lives
-    // on profiles (label + approximate point), not in a map page.
+    // one segmented choice -- Newest (clock), Nearest (map pin,
+    // approximate owner distance), Trusted (shield, owner trust
+    // score). Location itself lives on profiles, not a map page.
     feed.insertAdjacentHTML(
         "beforebegin",
         '<div class="feed-toolbar">' +
@@ -1979,10 +2022,15 @@ if (feed) {
                 '<span class="sort-label" id="sortLabel">Sort</span>' +
                 '<div class="segmented" role="group" aria-labelledby="sortLabel">' +
                     '<button type="button" class="segment active" id="sortNewest" ' +
-                        'aria-pressed="true">Newest</button>' +
+                        'data-sort="newest" aria-pressed="true">' +
+                        '<i data-lucide="clock"></i><span>Newest</span></button>' +
                     '<button type="button" class="segment" id="sortNearest" ' +
-                        'aria-pressed="false">' +
+                        'data-sort="nearest" aria-pressed="false">' +
                         '<i data-lucide="map-pin"></i><span>Nearest</span></button>' +
+                    '<button type="button" class="segment" id="sortTrusted" ' +
+                        'data-sort="trusted" aria-pressed="false" ' +
+                        'aria-label="Sort by most trusted owner">' +
+                        '<i data-lucide="shield-check"></i><span>Trusted</span></button>' +
                 '</div>' +
             '</div>' +
         '</div>' +
@@ -2051,7 +2099,7 @@ if (feed) {
     async function loadPosts(append) {
         const asked = searchText.trim();
         const type = activeType;
-        const nearest = nearestFirst;
+        const sort = feedSort;
         const point = myPoint;
         // Filter on the SERVER: filtering page 1 in the browser hid
         // older rentals/giveaways behind newer lends.
@@ -2061,17 +2109,15 @@ if (feed) {
         });
         if (asked) { params.set("q", asked); }
         if (type !== "all") { params.set("terms", type); }
-        if (nearest) {
-            params.set("sort", "nearest");
-            if (point) {
-                params.set("lat", String(point.lat));
-                params.set("lng", String(point.lng));
-            }
+        if (sort !== "newest") { params.set("sort", sort); }
+        if (sort === "nearest" && point) {
+            params.set("lat", String(point.lat));
+            params.set("lng", String(point.lng));
         }
         const data = await api("/posts?" + params.toString());
         // A slower earlier search must not overwrite newer results.
         if (data && asked === searchText.trim() && type === activeType
-                && nearest === nearestFirst) {
+                && sort === feedSort) {
             posts = append ? posts.concat(data) : data;
             feedHasMore = data.length === PAGE_SIZE;
         }
@@ -2198,6 +2244,7 @@ if (feed) {
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
                         '<a class="user-link" href="profile.html#' + post.author_id + '">' + escapeHtml(post.is_mine ? "You" : post.author_name) + '</a>' +
+                        authorTrustHtml(post) +
                         '<span>&middot;</span>' +
                         '<span>' + escapeHtml(timeAgo(post.created_at)) + '</span>' +
                     '</div>' +
@@ -2261,26 +2308,39 @@ if (feed) {
         return posts.find(function (p) { return p.id === id; });
     });
 
-    // Sort: Newest | Nearest. "Nearest" uses the saved coarse
-    // point if sharing is on, otherwise asks the browser (this
-    // tap is the permission moment). Nothing is stored by
+    // Sort: Newest | Nearest | Trusted. "Nearest" uses the
+    // saved coarse point if sharing is on, otherwise asks the
+    // browser (this tap is the permission moment). "Trusted"
+    // orders by the owner's trust score. Nothing is stored by
     // sorting alone; only the sort choice is remembered.
-    const sortNewestBtn = document.getElementById("sortNewest");
-    const sortNearestBtn = document.getElementById("sortNearest");
+    const sortButtons = {
+        newest: document.getElementById("sortNewest"),
+        nearest: document.getElementById("sortNearest"),
+        trusted: document.getElementById("sortTrusted")
+    };
+    const sortNearestBtn = sortButtons.nearest;
     const nearestStatus = document.getElementById("nearestStatus");
 
     function paintSort() {
-        sortNewestBtn.classList.toggle("active", !nearestFirst);
-        sortNewestBtn.setAttribute("aria-pressed", String(!nearestFirst));
-        sortNearestBtn.classList.toggle("active", nearestFirst);
-        sortNearestBtn.setAttribute("aria-pressed", String(nearestFirst));
+        Object.keys(sortButtons).forEach(function (key) {
+            const active = feedSort === key;
+            sortButtons[key].classList.toggle("active", active);
+            sortButtons[key].setAttribute("aria-pressed", String(active));
+        });
     }
 
     function rememberSort() {
         try {
-            localStorage.setItem("sharekart_feed_sort",
-                                 nearestFirst ? "nearest" : "newest");
+            localStorage.setItem("sharekart_feed_sort", feedSort);
         } catch (error) { /* private mode: choice lasts the visit */ }
+    }
+
+    function chooseSort(sort, statusHtml) {
+        feedSort = sort;
+        paintSort();
+        rememberSort();
+        setSortStatus(statusHtml || "");
+        refreshFeed();
     }
 
     function setSortStatus(html) {
@@ -2297,28 +2357,27 @@ if (feed) {
             : null;
     }
 
-    sortNewestBtn.addEventListener("click", function () {
-        if (!nearestFirst) { return; }
-        nearestFirst = false;
-        paintSort();
-        rememberSort();
-        setSortStatus("");
-        refreshFeed();
+    sortButtons.newest.addEventListener("click", function () {
+        if (feedSort !== "newest") { chooseSort("newest"); }
+    });
+
+    sortButtons.trusted.addEventListener("click", function () {
+        if (feedSort !== "trusted") {
+            chooseSort("trusted",
+                "Sorted by owner trust score, earned from " +
+                "completed shares and on-time returns.");
+        }
     });
 
     sortNearestBtn.addEventListener("click", async function () {
-        if (nearestFirst) { return; }
+        if (feedSort === "nearest") { return; }
         const restore = setBusy(sortNearestBtn, "Locating\u2026");
         try {
             if (!myPoint) { myPoint = await savedPoint(); }
             if (!myPoint) { myPoint = await browserLocation(); }
-            nearestFirst = true;
-            paintSort();
-            rememberSort();
-            setSortStatus(
+            chooseSort("nearest",
                 "Sorted by approximate distance. Owners who do not " +
                 "share their area appear last.");
-            refreshFeed();
         } catch (error) {
             toast(error.message, "error");
             setSortStatus(
@@ -2331,27 +2390,36 @@ if (feed) {
         }
     });
 
-    // Restore last visit's sort choice. Nearest is only restored
-    // from a saved sharing point -- never prompt for location on
-    // page load; without a saved point the feed stays Newest and
-    // one tap on Nearest asks.
-    let wantedNearest = false;
+    // Restore last visit's sort choice. Trusted restores
+    // directly; Nearest only from a saved sharing point --
+    // never prompt for location on page load; without a saved
+    // point the feed stays Newest and one tap on Nearest asks.
+    let wantedSort = "newest";
     try {
-        wantedNearest =
-            localStorage.getItem("sharekart_feed_sort") === "nearest";
+        const saved = localStorage.getItem("sharekart_feed_sort");
+        if (saved === "nearest" || saved === "trusted") {
+            wantedSort = saved;
+        }
     } catch (error) { /* ignore */ }
-    const sortReady = wantedNearest
-        ? savedPoint().then(function (point) {
-              if (point) {
-                  myPoint = point;
-                  nearestFirst = true;
-                  paintSort();
-                  setSortStatus(
-                      "Sorted by approximate distance. Owners who do " +
-                      "not share their area appear last.");
-              }
-          })
-        : Promise.resolve();
+    let sortReady = Promise.resolve();
+    if (wantedSort === "trusted") {
+        feedSort = "trusted";
+        paintSort();
+        setSortStatus(
+            "Sorted by owner trust score, earned from " +
+            "completed shares and on-time returns.");
+    } else if (wantedSort === "nearest") {
+        sortReady = savedPoint().then(function (point) {
+            if (point) {
+                myPoint = point;
+                feedSort = "nearest";
+                paintSort();
+                setSortStatus(
+                    "Sorted by approximate distance. Owners who do " +
+                    "not share their area appear last.");
+            }
+        });
+    }
 
     filterButtons.forEach(function (button) {
         button.addEventListener("click", function () {
@@ -2779,6 +2847,7 @@ if (communityApp) {
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
                         '<a class="user-link" href="profile.html#' + post.author_id + '">' + escapeHtml(post.is_mine ? "You" : post.author_name) + '</a>' +
+                        authorTrustHtml(post) +
                         '<span>&middot;</span><span>' + escapeHtml(timeAgo(post.created_at)) + '</span>' +
                     '</div>' +
                     postButtons(post, c) +
@@ -2798,6 +2867,7 @@ if (communityApp) {
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
                         '<a class="user-link" href="profile.html#' + post.author_id + '">' + escapeHtml(post.is_mine ? "You" : post.author_name) + '</a>' +
+                        authorTrustHtml(post) +
                         '<span>&middot;</span><span>' + escapeHtml(timeAgo(post.created_at)) + '</span>' +
                     '</div>' +
                     postButtons(post, c) +
@@ -4219,6 +4289,22 @@ if (profileApp) {
                   'below so people know where you are from.</span></p>'
                 : '');
 
+        // Trust: badge + points + the record behind them, so
+        // the score is explainable at a glance.
+        const trustBits = [
+            Number(p.trust_points || 0) + " trust points",
+            Number(p.completed_count || 0) + " completed " +
+                (p.completed_count === 1 ? "share" : "shares")
+        ];
+        if (p.on_time_rate !== null && p.on_time_rate !== undefined) {
+            trustBits.push(p.on_time_rate + "% on-time returns");
+        }
+        const trustLine =
+            '<p class="profile-trust">' +
+            trustBadgeHtml(p.trust_points, p.trust_level) +
+            '<span>' + escapeHtml(trustBits.join(" \u00b7 ")) +
+            '</span></p>';
+
         profileApp.innerHTML =
             noticeHtml() +
 
@@ -4226,6 +4312,7 @@ if (profileApp) {
                 avatarHtml(p.name, p.avatar, "c-logo c-logo-lg avatar-round") +
                 '<div class="grow">' +
                     '<h1>' + escapeHtml(p.name) + (p.is_me ? '<span class="role-badge">You</span>' : '') + '</h1>' +
+                    trustLine +
                     locationLine +
                     '<p class="c-meta">' + details.join(' &middot; ') + '</p>' +
                     '<p class="detail-desc">' + bio + '</p>' +

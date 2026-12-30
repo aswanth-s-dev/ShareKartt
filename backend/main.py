@@ -50,6 +50,7 @@ _ADDED_COLUMNS = {
         "requested_duration_days": "INTEGER",
         "pending_extension_days": "INTEGER",
         "extension_requested_at": "TIMESTAMPTZ",
+        "approved_extension_days": "INTEGER",
         "total_price": "NUMERIC(12, 2)",
     },
     "posts": {
@@ -1137,6 +1138,152 @@ def author_card_info_for(db, user_ids):
             for user_id, avatar, label in rows}
 
 
+# ---------------------------------------------------------
+# Trust score
+#
+# Lending runs on trust, so reputation is derived from the
+# transaction history itself -- never a stored counter that
+# can drift from what actually happened. Only transactions
+# both sides confirmed count: lend/rent finishes when the
+# owner confirms the return ("returned"), a giveaway when
+# the owner marks the handover ("completed").
+#
+#   completed lend/rent   lender +10, borrower +10
+#   on-time return        borrower +5 (mark-returned time
+#                         is what counts, not owner confirm)
+#   extension honoured    borrower +3 (approved extension,
+#                         loan then completed)
+#   giveaway completed    giver +15, receiver +5
+#   late return           borrower -5, once per loan
+#   profile complete      +5 once (photo + area label)
+#   Google-linked         +5 once (verified email)
+#
+# Anti-farming: per pair of users, only their FIRST completed
+# transaction earns transaction points -- lending the same
+# book back and forth to a friend cannot inflate a score.
+# The late penalty is the one exception: it always applies,
+# because being late is late whoever it was to. Starter
+# points (profile/Google) are unaffected by the pair rule.
+# The total never goes below zero, and a brand-new user is
+# labelled "New member", not low-trust: no history is not
+# bad history.
+# ---------------------------------------------------------
+
+TRUST_LEVELS = ((100, "Community pillar"), (50, "Highly trusted"),
+                (20, "Trusted"), (0, "New member"))
+
+
+def trust_level(points):
+    for threshold, label in TRUST_LEVELS:
+        if points >= threshold:
+            return label
+    return "New member"
+
+
+def _aware(value):
+    """SQLite hands back naive datetimes; Postgres aware ones.
+    Normalise so comparisons never mix the two."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def trust_for_users(db, user_ids):
+    """{user_id: {trust_points, trust_level, completed_count,
+    on_time_rate}} for many users in a constant number of
+    queries (transactions + starter flags), however many
+    cards/profiles are being rendered."""
+    ids = {uid for uid in user_ids if uid is not None}
+    result = {uid: {"trust_points": 0, "completed_count": 0,
+                    "_on_time": 0, "_borrowed_done": 0}
+              for uid in ids}
+    if not ids:
+        return {}
+
+    # Starter points: Google-linked (verified email) and a
+    # complete profile (photo + public area label), one query.
+    for user, profile in (db.query(models.User, models.UserProfile)
+                            .outerjoin(models.UserProfile,
+                                       models.UserProfile.user_id
+                                       == models.User.id)
+                            .filter(models.User.id.in_(ids)).all()):
+        if user.google_sub:
+            result[user.id]["trust_points"] += 5
+        if profile and profile.avatar and profile.location:
+            result[user.id]["trust_points"] += 5
+
+    # Every completed transaction touching these users, oldest
+    # first, so "first transaction per pair" is well-defined.
+    # One query with the post joined for owner + terms.
+    rows = (db.query(models.BorrowRequest, models.Post.author_id,
+                     models.Post.terms)
+              .join(models.Post,
+                    models.Post.id == models.BorrowRequest.post_id)
+              .filter(models.BorrowRequest.status.in_(
+                          ["returned", "completed"]),
+                      or_(models.Post.author_id.in_(ids),
+                          models.BorrowRequest.requester_id.in_(ids)))
+              .all())
+    rows.sort(key=lambda row: (
+        _aware(row[0].completed_at or row[0].returned_at
+               or row[0].created_at) or datetime.min.replace(
+                   tzinfo=timezone.utc),
+        row[0].id))
+
+    seen_pairs = set()
+    for req, owner_id, terms in rows:
+        borrower_id = req.requester_id
+        pair = frozenset((owner_id, borrower_id))
+        first_for_pair = pair not in seen_pairs
+        seen_pairs.add(pair)
+
+        giveaway = terms == "giveaway" or req.status == "completed"
+        returned_at = _aware(req.returned_at)
+        due_at = _aware(req.due_at)
+        late = (not giveaway and returned_at is not None
+                and due_at is not None and returned_at > due_at)
+        on_time = (not giveaway and returned_at is not None
+                   and due_at is not None and returned_at <= due_at)
+
+        for uid in (owner_id, borrower_id):
+            if uid in result:
+                result[uid]["completed_count"] += 1
+
+        if borrower_id in result and not giveaway \
+                and returned_at is not None and due_at is not None:
+            result[borrower_id]["_borrowed_done"] += 1
+            if on_time:
+                result[borrower_id]["_on_time"] += 1
+
+        if first_for_pair:
+            if giveaway:
+                if owner_id in result:
+                    result[owner_id]["trust_points"] += 15
+                if borrower_id in result:
+                    result[borrower_id]["trust_points"] += 5
+            else:
+                if owner_id in result:
+                    result[owner_id]["trust_points"] += 10
+                if borrower_id in result:
+                    result[borrower_id]["trust_points"] += 10
+                    if on_time:
+                        result[borrower_id]["trust_points"] += 5
+                    if req.approved_extension_days:
+                        result[borrower_id]["trust_points"] += 3
+        # Late penalty always applies, pair rule or not.
+        if late and borrower_id in result:
+            result[borrower_id]["trust_points"] -= 5
+
+    for entry in result.values():
+        entry["trust_points"] = max(0, entry["trust_points"])
+        entry["trust_level"] = trust_level(entry["trust_points"])
+        done = entry.pop("_borrowed_done")
+        on_time = entry.pop("_on_time")
+        entry["on_time_rate"] = (round(100 * on_time / done)
+                                 if done else None)
+    return result
+
+
 def post_to_dict(p, viewer=None, db=None, facts=None):
     data = {
         "id": p.id,
@@ -1160,6 +1307,8 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
         "i_requested": False,
         "distance_km": None,
         "author_location_label": None,  # filled below / in bulk
+        "author_trust_points": 0,
+        "author_trust_level": "New member",
     }
     # Extra facts that depend on WHO is looking at the post.
     # For a single post we can query them directly; for a list,
@@ -1176,6 +1325,9 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
                                  if author_profile else None)
         data["author_location_label"] = (author_profile.location
                                          if author_profile else None)
+        trust = trust_for_users(db, [p.author_id]).get(p.author_id, {})
+        data["author_trust_points"] = trust.get("trust_points", 0)
+        data["author_trust_level"] = trust.get("trust_level", "New member")
         if viewer is not None:
             data["is_mine"] = p.author_id == viewer.id
             if p.kind == "request":
@@ -1235,8 +1387,9 @@ def posts_to_dict(posts, viewer, db, distances=None):
         }
 
     # Author photos + location labels for the whole page in one
-    # grouped query.
+    # grouped query; trust scores likewise in constant queries.
     author_info = author_card_info_for(db, [p.author_id for p in posts])
+    trust = trust_for_users(db, [p.author_id for p in posts])
 
     return [
         post_to_dict(p, facts={
@@ -1247,6 +1400,10 @@ def posts_to_dict(posts, viewer, db, distances=None):
             "i_requested": p.id in i_requested_ids,
             "distance_km": (distances or {}).get(p.author_id),
             "author_location_label": author_info.get(p.author_id, (None, None))[1],
+            "author_trust_points": trust.get(p.author_id, {}).get(
+                "trust_points", 0),
+            "author_trust_level": trust.get(p.author_id, {}).get(
+                "trust_level", "New member"),
         })
         for p in posts
     ]
@@ -1283,7 +1440,10 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
                # lat/lng is the caller's point: coarsened server-side
                # and never stored; without it, the caller's saved
                # point is used, and with neither it is a 422.
-               sort: str = Query("newest", pattern="^(newest|nearest)$"),
+               # sort=trusted orders by the owner's trust score,
+               # newest breaking ties.
+               sort: str = Query("newest",
+                                 pattern="^(newest|nearest|trusted)$"),
                lat: float | None = Query(None, ge=-90, le=90),
                lng: float | None = Query(None, ge=-180, le=180),
                # Pagination: ?limit=20&offset=40 returns items 41-60.
@@ -1329,32 +1489,43 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
         query = query.filter(models.Post.title.ilike(like_pattern(q), escape="\\"))
 
     distances = None
-    if centre is not None:
-        # Distance is computed in Python (haversine on coarse
-        # points), so ordering happens before pagination here:
-        # fetch the matching set, sort, then slice the page.
-        # Fine at college scale; PostGIS is the scale-up path.
+    if centre is not None or sort == "trusted":
+        # Distance (haversine on coarse points) and trust scores
+        # are computed in Python, so ordering happens before
+        # pagination here: fetch the matching set, sort, then
+        # slice the page. Fine at college scale; PostGIS / a
+        # materialised score is the scale-up path.
         posts = query.all()
-        owner_points = {
-            row.user_id: (row.approx_lat, row.approx_lng)
-            for row in db.query(models.UserProfile)
-                .filter(models.UserProfile.share_location.is_(True),
-                        models.UserProfile.approx_lat.isnot(None),
-                        models.UserProfile.approx_lng.isnot(None))
-                .all()
-        }
-        distances = {}
-        for post in posts:
-            point = owner_points.get(post.author_id)
-            if point is not None and post.author_id != current_user.id:
-                distances[post.author_id] = round(
-                    haversine_km(centre[0], centre[1], point[0], point[1]), 1)
+        if centre is not None:
+            owner_points = {
+                row.user_id: (row.approx_lat, row.approx_lng)
+                for row in db.query(models.UserProfile)
+                    .filter(models.UserProfile.share_location.is_(True),
+                            models.UserProfile.approx_lat.isnot(None),
+                            models.UserProfile.approx_lng.isnot(None))
+                    .all()
+            }
+            distances = {}
+            for post in posts:
+                point = owner_points.get(post.author_id)
+                if point is not None and post.author_id != current_user.id:
+                    distances[post.author_id] = round(
+                        haversine_km(centre[0], centre[1],
+                                     point[0], point[1]), 1)
         if sort == "nearest":
             # Nearest first; no-location owners last; newest breaks
             # ties so the order is stable between pages.
             posts.sort(key=lambda post: (
                 distances.get(post.author_id) is None,
                 distances.get(post.author_id) or 0.0,
+                -(post.created_at.timestamp() if post.created_at else 0),
+                -post.id,
+            ))
+        elif sort == "trusted":
+            # Most trusted owner first; newest breaks ties.
+            trust = trust_for_users(db, [p.author_id for p in posts])
+            posts.sort(key=lambda post: (
+                -trust.get(post.author_id, {}).get("trust_points", 0),
                 -(post.created_at.timestamp() if post.created_at else 0),
                 -post.id,
             ))
@@ -2027,6 +2198,11 @@ def act_on_request(request_id: IdParam,
         if base is not None and base.tzinfo is None:
             base = base.replace(tzinfo=timezone.utc)
         req.due_at = (base or now) + timedelta(days=extra)
+        # Remember an extension was approved, so completing the
+        # loan can earn the borrower's extension-honoured trust
+        # points (pending fields are cleared here).
+        req.approved_extension_days = (
+            (req.approved_extension_days or 0) + extra)
         if post.terms == "rent" and post.price is not None:
             req.total_price = (req.total_price or 0) + post.price * extra
         req.pending_extension_days = None
@@ -2411,6 +2587,9 @@ def profile_to_dict(user, viewer, db):
         "posts_count": posts_count,
         "lent_count": lent_count,
         "borrowed_count": borrowed_count,
+        **trust_for_users(db, [user.id]).get(user.id, {
+            "trust_points": 0, "trust_level": "New member",
+            "completed_count": 0, "on_time_rate": None}),
         # Location sharing: own profile gets the full state;
         # other viewers get the coarse point only when the
         # owner opted in (for the profile mini map), never

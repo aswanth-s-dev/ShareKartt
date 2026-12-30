@@ -1138,3 +1138,44 @@ body.modal-open { overflow: hidden; }
 @media (max-width: 640px) {
     input, select, textarea { font-size: 16px; }
 }
+
+/* =========================
+   TRUST BADGES
+   Level pill shown by an owner's name (cards, detail sheet,
+   profile). Colour deepens with the level; "New member" is
+   a neutral welcome, not a warning.
+========================= */
+.trust-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.5;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+.trust-badge svg { width: 12px; height: 12px; flex-shrink: 0; }
+.trust-new-member       { background: #eef2f7; color: #475569; }
+.trust-trusted          { background: #fef3c7; color: #92400e; }
+.trust-highly-trusted   { background: #dcfce7; color: #166534; }
+.trust-community-pillar { background: #e0e7ff; color: #3730a3; }
+
+.item-trust {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.profile-trust {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    margin: 6px 0 2px;
+    font-size: 13px;
+    color: var(--secondary);
+}
+.profile-trust > span { min-width: 0; overflow-wrap: break-word; }

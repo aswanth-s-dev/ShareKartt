@@ -130,6 +130,12 @@ class PostOut(BaseModel):
     # "Naduvannur, Kozhikode"), like a marketplace seller
     # location. Plain text the owner typed; null if not set.
     author_location_label: Optional[str] = None
+    # Owner's trust score, derived from completed transactions
+    # (see trust_for_users in main.py). Level is the badge label:
+    # "New member" / "Trusted" / "Highly trusted" /
+    # "Community pillar".
+    author_trust_points: int = 0
+    author_trust_level: str = "New member"
 
 class PostImageOut(BaseModel):
     # Full-size item photo (data URL), fetched only when the detail
@@ -317,6 +323,14 @@ class ProfileOut(BaseModel):
     posts_count: int
     lent_count: int
     borrowed_count: int
+    # Trust score derived from completed transactions (never a
+    # stored counter). on_time_rate is the % of this user's
+    # completed lend/rent borrowings returned by the due date,
+    # or null when they have not borrowed yet.
+    trust_points: int = 0
+    trust_level: str = "New member"
+    completed_count: int = 0
+    on_time_rate: Optional[int] = None
     # Location sharing state. approx_* is the coarse (~1 km
     # grid) point: present on your own profile, and on someone
     # else's only when they opted into sharing (it powers the

@@ -94,6 +94,8 @@ class BorrowRequest(Base):
     duration_days = Column(Integer)                   # lend/rent period agreed at approval
     pending_extension_days = Column(Integer)          # extension awaiting owner decision
     extension_requested_at = Column(DateTime(timezone=True))
+    approved_extension_days = Column(Integer)         # total extension days the owner approved
+                                                      # (trust score: extension honoured)
     total_price = Column(Numeric(12, 2))              # rent only: price x days, frozen at approval
     # (12 digits, not 10: max price 99,999,999.99 x 90 days needs them,
     # and Numeric(10,2) overflowed on Postgres at approval time)

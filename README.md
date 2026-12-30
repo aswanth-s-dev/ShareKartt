@@ -228,6 +228,58 @@ the map card is dropped and the location label line remains.
   `ST_DWithin`/`ST_Distance` server-side, replacing the
   bounding-box + Python haversine. The API shape would not change.
 
+## Trust score
+
+Lending runs on trust, so every member carries a reputation score
+**derived from their completed transaction history** — never a
+stored counter that can drift from what actually happened
+(`trust_for_users` in `backend/main.py`). Only transactions both
+sides confirmed count: a lend/rent finishes when the owner confirms
+the return (`returned`), a giveaway when the owner marks the
+handover (`completed`). Points:
+
+| Event | Who | Points |
+|---|---|---|
+| Completed lend/rent | lender and borrower | +10 each |
+| On-time return (borrower's mark-returned time ≤ due date) | borrower | +5 |
+| Approved extension, loan then completed | borrower | +3 |
+| Giveaway completed | giver / receiver | +15 / +5 |
+| Late return | borrower | −5, once per loan |
+| Profile complete (photo + area label) | — | +5 once |
+| Google-linked (verified email) | — | +5 once |
+
+**Anti-farming:** per pair of users, only their **first** completed
+transaction earns transaction points — lending the same book back
+and forth to a friend cannot inflate a score, in either direction.
+The late penalty is the one exception: it always applies, because
+being late is late whoever it was to. Starter points are unaffected
+by the pair rule, and the total never goes below zero.
+
+**Levels** (badge label; points are the detail): 🌱 New member
+0–19, ⭐ Trusted 20–49, 🛡 Highly trusted 50–99, 👑 Community
+pillar 100+. A brand-new user is a "New member", never low-trust —
+no history is not bad history, which avoids the cold-start trap
+where newcomers can never get chosen.
+
+**Where it shows:** badge next to the owner's name on item cards,
+owner trust line in the item detail sheet, and on the profile
+header with the record behind it ("35 trust points · 4 completed
+shares · 100% on-time returns"). Payloads carry
+`author_trust_points`/`author_trust_level` on posts and
+`trust_points`/`trust_level`/`completed_count`/`on_time_rate` on
+profiles. The feed sort is one segmented control — **Newest**
+(clock) | **Nearest** (map pin) | **Trusted** (shield,
+`GET /posts?sort=trusted`, owner score descending, newest breaking
+ties) — and the choice persists across visits. Scores are computed
+in a constant number of grouped queries per page (no N+1); at real
+scale this becomes a materialised score updated on transaction
+completion, with the same formula.
+
+This is the Airbnb/eBay reputation idea adapted to lending:
+two-sided confirmation makes the underlying events hard to fake,
+the pair rule stops collusion farming, and generosity (giveaways)
+is weighted highest because it is the behaviour the community most
+wants to reward.
 
 ## Google sign-in
 
@@ -387,7 +439,7 @@ token; cookie-authenticated mutations also need the
 | Area        | Endpoints |
 | ----------- | --------- |
 | Health      | `GET /healthz`, `GET /db-check` |
-| Posts       | `POST /posts`, `GET /posts?terms=&q=`, `GET /posts/{id}/image`, `DELETE /posts/{id}` |
+| Posts       | `POST /posts`, `GET /posts?terms=&q=&sort=newest\|nearest\|trusted`, `GET /posts/{id}/image`, `DELETE /posts/{id}` |
 | Communities | `POST/GET /communities`, `POST /communities/{id}/join`, `GET/PATCH /communities/{id}/requests`, `POST/GET /communities/{id}/posts`, `GET /communities/{id}/members` |
 | Requests    | `POST /posts/{id}/requests` (`requested_duration_days`), `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel\|mark_returned\|confirm_return\|request_extension\|approve_extension\|decline_extension\|cancel_extension", "duration_days": 7, "extension_days": 3}` |
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |

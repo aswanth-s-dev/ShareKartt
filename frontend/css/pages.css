@@ -1067,7 +1067,8 @@ a.mini-btn {
    NEARBY MAP
 ========================= */
 
-/* Feed toolbar: sort choice + map link on one clean line */
+/* Feed toolbar: one segmented sort choice on a clean line --
+   Newest (clock) | Nearest (pin) | Trusted (shield). */
 .feed-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -1081,6 +1082,7 @@ a.mini-btn {
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    max-width: 100%;
 }
 
 .sort-label {
@@ -1100,9 +1102,10 @@ a.mini-btn {
 .segment {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 5px;
-    min-height: 36px;
-    padding: 6px 14px;
+    min-height: 38px;
+    padding: 6px 13px;
     border: 0;
     border-radius: 999px;
     background: transparent;
@@ -1129,8 +1132,20 @@ a.mini-btn {
 .sort-status { margin: -6px 0 12px; }
 
 @media (max-width: 480px) {
+    /* Three segments share the row evenly at phone width, so
+       Newest | Nearest | Trusted never wraps or clips. */
     .feed-toolbar { gap: 6px 8px; }
-    .segment { padding: 6px 11px; font-size: 13px; }
+    .sort-control { width: 100%; }
+    .segmented { flex: 1; min-width: 0; }
+    .segment {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 4px;
+        gap: 4px;
+        font-size: 13px;
+        white-space: nowrap;
+    }
+    .segment svg { width: 14px; height: 14px; flex-shrink: 0; }
 }
 
 .distance-badge {
