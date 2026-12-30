@@ -168,7 +168,8 @@ launch beyond a college demo.
 ## Profile location and distance sorting
 
 Location lives on the **profile**, marketplace-style (like a seller
-location on OLX) — there is no map page and no Nearby tab. Two
+location on OLX) — there is no map page and no Nearby tab, but a
+profile can carry a small approximate-area map (below). Two
 separate things, both user-controlled:
 
 - **Location label (public text).** The user types an area/city
@@ -181,13 +182,18 @@ separate things, both user-controlled:
   item cards (home, community, profile) and in the item detail
   sheet. On someone else's profile header the label is joined by
   "~X km away" when both viewer and owner opted into distance
-  sharing (`distance_km` on the profile payload, null otherwise;
-  the owner's coordinates are never returned). Empty means nothing is shown — no clutter. Clearing the
+  sharing (`distance_km` on the profile payload, null otherwise).
+  Empty means nothing is shown — no clutter. Clearing the
   field removes it; omitting it from `PATCH /me/profile` leaves it
   unchanged.
-- **Approximate point (opt-in, for distance).** "Use my current
-  location" in the same card shares a coarse point so cards can show
-  "~2.3 km away" and the feed can sort Nearest. Privacy is enforced
+- **Approximate point (opt-in, for distance + profile map).** "Use my
+  current location" in the same card shares a coarse point so cards
+  can show "~2.3 km away", the feed can sort Nearest, and the user's
+  profile shows a mini map of the approximate area (a ~800 m circle
+  on Leaflet/OpenStreetMap, lazy-loaded only on the profile page
+  when a map is needed; the owner sees the same map as a preview in
+  their Location card). The Location card and privacy policy state
+  this plainly before the user opts in. Privacy is enforced
   on the server, not just promised in the UI:
   - **Off by default, opt-in only.** Nothing is stored until the user
     turns sharing on. The browser is asked for device location only
@@ -195,7 +201,9 @@ separate things, both user-controlled:
   - **Coarse only.** Coordinates are rounded to 2 decimal places
     (a ~1 km grid) in the browser and again on the server before
     storage (`user_profiles.approx_lat/approx_lng`). Exact device
-    coordinates are never stored and never returned by any endpoint.
+    coordinates are never stored and never returned by any endpoint;
+    the coarse point is returned on a profile only when its owner
+    opted in (that is what draws the mini map), and is null otherwise.
     Turning sharing off **deletes** the stored point. The label is
     independent: turning distance sharing off does not clear it.
   - **Caller coordinates are not stored.** The feed's
@@ -210,9 +218,11 @@ separate things, both user-controlled:
 
 `GET /nearby` remains as an API (opted-in users near a point, with
 coarse point, distance, location label and item summaries) even
-though the map UI was removed: the distance machinery is the same,
-keeping it costs nothing, and a future client can build on it. The
-Leaflet/OpenStreetMap dependency went with the map page.
+though the full map page was removed: the distance machinery is the
+same, keeping it costs nothing, and a future client can build on it.
+Leaflet 1.9.4 (pinned + SRI) and OpenStreetMap tiles are used only
+for the profile mini map, loaded lazily; if the CDN is unreachable
+the map card is dropped and the location label line remains.
 
 - **Scale-up path:** PostGIS `geography` column + GiST index and
   `ST_DWithin`/`ST_Distance` server-side, replacing the

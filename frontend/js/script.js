@@ -3819,6 +3819,9 @@ if (profileApp) {
     let pendingAvatar = undefined;
     let avatarGen = 0;          // stale photo processing must not win
     let avatarProcessing = false;
+    let profileMap = null;      // Leaflet instance, when shown
+    let leafletPromise = null;  // lazy CDN load, profile page only
+    let mapGen = 0;             // stale map loads must not win
 
     /* ----- small helpers ----- */
 
@@ -3894,6 +3897,97 @@ if (profileApp) {
     }
 
 
+    // Mini map of the approximate area, shown only when the
+    // profile owner opted into distance sharing. The point is
+    // the coarse ~1 km grid value; a circle (not a pin) shows
+    // that it is an area, not an exact place. Leaflet loads
+    // lazily from the CDN only when a map is actually needed;
+    // if it fails, the card is removed and the label line in
+    // the header still tells the story.
+    function profileMapHtml(p) {
+        if (!p.share_location || p.approx_lat == null ||
+                p.approx_lng == null) {
+            return "";
+        }
+        const label = p.location_label || p.location;
+        const distance = p.is_me ? null : formatDistance(p.distance_km);
+        const extra = [label ? escapeHtml(label) : "",
+                       distance ? escapeHtml(distance) : ""]
+            .filter(Boolean).join(" &middot; ");
+        return (
+            '<section class="profile-map-card" id="profileMapCard">' +
+                '<div id="profileMap" role="img" ' +
+                    'aria-label="Map showing the approximate area"></div>' +
+                '<p class="note profile-map-caption">' +
+                'Approximate area \u2014 exact location is never shared.' +
+                (extra ? ' ' + extra + '.' : '') +
+                '</p>' +
+            '</section>'
+        );
+    }
+
+    function loadLeaflet() {
+        if (window.L) { return Promise.resolve(); }
+        if (leafletPromise) { return leafletPromise; }
+        leafletPromise = new Promise(function (resolve, reject) {
+            const css = document.createElement("link");
+            css.rel = "stylesheet";
+            css.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+            css.integrity =
+                "sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H";
+            css.crossOrigin = "anonymous";
+            document.head.appendChild(css);
+            const script = document.createElement("script");
+            script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+            script.integrity =
+                "sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH";
+            script.crossOrigin = "anonymous";
+            script.onload = function () { resolve(); };
+            script.onerror = function () {
+                leafletPromise = null;
+                reject(new Error("Leaflet failed to load"));
+            };
+            document.head.appendChild(script);
+        });
+        return leafletPromise;
+    }
+
+    function initProfileMap(p) {
+        const el = document.getElementById("profileMap");
+        if (!el) { return; }
+        const gen = ++mapGen;
+        const lat = Number(p.approx_lat);
+        const lng = Number(p.approx_lng);
+        loadLeaflet().then(function () {
+            if (gen !== mapGen || !document.body.contains(el)) {
+                return;
+            }
+            if (profileMap) {
+                profileMap.remove();
+                profileMap = null;
+            }
+            profileMap = L.map(el, { scrollWheelZoom: false })
+                .setView([lat, lng], 13);
+            L.tileLayer(
+                "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+                { maxZoom: 19,
+                  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }
+            ).addTo(profileMap);
+            L.circle([lat, lng], {
+                radius: 800, color: "#1e3a5f", weight: 2,
+                fillColor: "#3b82f6", fillOpacity: 0.18
+            }).addTo(profileMap);
+            L.circleMarker([lat, lng], {
+                radius: 4, color: "#1e3a5f", weight: 2,
+                fillColor: "#3b82f6", fillOpacity: 0.9
+            }).addTo(profileMap);
+        }).catch(function () {
+            // CDN unreachable: drop the map, keep the label line.
+            const card = document.getElementById("profileMapCard");
+            if (card && gen === mapGen) { card.remove(); }
+        });
+    }
+
     // One Location card, own profile only, marketplace-style:
     // a public area/city label the user types (shown on their
     // profile and item cards), plus an optional approximate
@@ -3919,12 +4013,16 @@ if (profileApp) {
                 '<p class="note">Shown on your profile and items. ' +
                 'Area or city only \u2014 clear and save to remove.</p>' +
                 '<p class="note">' + (on
-                    ? 'Distance on: members see roughly how far your ' +
-                      'items are (~1 km accuracy, never exact).'
+                    ? 'Distance on: members see your approximate ' +
+                      'area on a map on your profile and roughly ' +
+                      'how far your items are (~1 km accuracy, ' +
+                      'never exact). Preview below.'
                     : 'Optional: share your approximate area ' +
-                      '(~1 km, never exact) for distance and ' +
+                      '(~1 km, never exact) to show it on a map ' +
+                      'on your profile, plus distance and ' +
                       'Nearest sort.') +
                 '</p>' +
+                (on ? profileMapHtml(p) : '') +
                 '<div class="form-actions">' +
                     (on
                         ? '<button type="button" class="mini-btn" ' +
@@ -4028,6 +4126,12 @@ if (profileApp) {
 
     function render() {
 
+        if (profileMap) {
+            profileMap.remove();
+            profileMap = null;
+        }
+        mapGen += 1;
+
         const p = profile;
         const firstName = p.name.split(" ")[0];
 
@@ -4069,6 +4173,8 @@ if (profileApp) {
                     : '') +
             '</section>' +
 
+            (p.is_me ? '' : profileMapHtml(p)) +
+
             (editing ? editFormHtml(p) : '') +
 
             statsHtml(p) +
@@ -4095,6 +4201,7 @@ if (profileApp) {
         }
 
         renderIcons();
+        initProfileMap(p);
 
         if (window.location.hash === "#account-settings") {
             const box = document.getElementById("accountSettings");
@@ -4283,7 +4390,7 @@ if (profileApp) {
                 .then(function (saved) {
                     Object.assign(profile, saved);
                     render();
-                    say("Distance sharing is on. Members can now see roughly how far your items are.", "success");
+                    say("Distance sharing is on. Members can now see your approximate area on a map on your profile and roughly how far your items are.", "success");
                 })
                 .catch(function (error) { toast(error.message, "error"); })
                 .finally(restore);

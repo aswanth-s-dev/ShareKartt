@@ -286,7 +286,7 @@ class ProfileOut(BaseModel):
     location_label: Optional[str] = None
     # Approximate distance from the viewer, only on someone
     # else's profile when both opted into distance sharing.
-    # Null otherwise; coordinates are never exposed.
+    # Null otherwise.
     distance_km: Optional[float] = None
     member_since: datetime
     is_me: bool
@@ -301,7 +301,11 @@ class ProfileOut(BaseModel):
     posts_count: int
     lent_count: int
     borrowed_count: int
-    # Location sharing state; coordinates only on your own profile.
+    # Location sharing state. approx_* is the coarse (~1 km
+    # grid) point: present on your own profile, and on someone
+    # else's only when they opted into sharing (it powers the
+    # approximate-area mini map on their profile). Exact
+    # coordinates are never stored, so never returned.
     share_location: bool = False
     approx_lat: Optional[float] = None
     approx_lng: Optional[float] = None

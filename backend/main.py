@@ -2297,12 +2297,16 @@ def profile_to_dict(user, viewer, db):
 
     # OLX-style seller distance on someone else's profile:
     # only when BOTH sides opted into approximate sharing.
-    # Computed from the coarse points; the other user's
-    # coordinates themselves are never returned.
+    # The owner's coarse (~1 km grid) point itself is also
+    # returned when they opted in, so their profile can show
+    # a mini map of the approximate area -- that is what the
+    # opt-in consents to, and the exact location is never
+    # stored, so it can never be returned.
+    sharing = bool(profile and profile.share_location
+                   and profile.approx_lat is not None
+                   and profile.approx_lng is not None)
     distance_km = None
-    if (not is_me and profile and profile.share_location
-            and profile.approx_lat is not None
-            and profile.approx_lng is not None):
+    if not is_me and sharing:
         viewer_point = saved_point(db, viewer.id)
         if viewer_point is not None:
             distance_km = round(haversine_km(
@@ -2325,11 +2329,15 @@ def profile_to_dict(user, viewer, db):
         "posts_count": posts_count,
         "lent_count": lent_count,
         "borrowed_count": borrowed_count,
-        # Location sharing: state visible so the owner can manage
-        # it; coordinates only ever on your own profile.
+        # Location sharing: own profile gets the full state;
+        # other viewers get the coarse point only when the
+        # owner opted in (for the profile mini map), never
+        # the update timestamp.
         **(location_to_dict(profile) if is_me else {
-            "share_location": False, "approx_lat": None,
-            "approx_lng": None, "location_updated_at": None}),
+            "share_location": sharing,
+            "approx_lat": profile.approx_lat if sharing else None,
+            "approx_lng": profile.approx_lng if sharing else None,
+            "location_updated_at": None}),
     }
 
 

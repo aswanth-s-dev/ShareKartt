@@ -1207,6 +1207,28 @@ a.mini-btn {
 }
 .profile-location svg { width: 15px; height: 15px; flex-shrink: 0; }
 .profile-location.muted { font-weight: 400; color: var(--secondary); }
+
+/* Approximate-area mini map on a profile (only when the owner
+   opted into distance sharing). Leaflet panes need z-index 0
+   so the map never covers the topbar or menus. */
+.profile-map-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px;
+    margin: 16px 0;
+}
+.location-card .profile-map-card {
+    border: none;
+    padding: 0;
+    margin: 10px 0 4px;
+}
+#profileMap {
+    height: 220px;
+    border-radius: calc(var(--radius) - 4px);
+    z-index: 0;
+}
+.profile-map-caption { margin: 8px 2px 2px; }
 .item-location {
     display: flex;
     align-items: center;

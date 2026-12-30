@@ -1,10 +1,11 @@
 """Profile location: public label, opt-in approximate point,
-distance sorting (the map UI was removed; GET /nearby remains).
+distance sorting, profile mini map (GET /nearby remains).
 
 Privacy properties under test: only coarse (~1 km grid)
-coordinates are ever stored or returned, opt-out deletes,
-non-opted-in users never appear, and the caller never sees
-themselves.
+coordinates are ever stored or returned, the coarse point
+appears on a profile only when its owner opted in (it draws
+the approximate-area mini map), opt-out deletes, non-opted-in
+users never appear, and the caller never sees themselves.
 """
 
 from conftest import make_post, make_user
@@ -35,14 +36,18 @@ def test_opt_in_stores_coarsened_only(client):
     fetched = client.get("/me/location", headers=headers).json()
     assert fetched == saved
 
-    # Own profile shows the coarse point; nobody else's does.
+    # Own profile shows the coarse point. So does another
+    # member's view -- opting in consents to the approximate
+    # area showing on a map on your profile -- but only the
+    # rounded grid values, never the exact input.
     me_id = client.get("/me", headers=headers).json()["id"]
     own = client.get(f"/users/{me_id}", headers=headers).json()
     assert own["approx_lat"] == 11.26 and own["share_location"] is True
     _, other = make_user(client, "Other", "other@example.com")
     seen = client.get(f"/users/{me_id}", headers=other).json()
-    assert seen["approx_lat"] is None and seen["approx_lng"] is None
-    assert seen["share_location"] is False
+    assert seen["approx_lat"] == 11.26 and seen["approx_lng"] == 75.78
+    assert seen["share_location"] is True
+    assert seen["location_updated_at"] is None
 
 
 def test_opt_out_deletes_coordinates(client):
@@ -287,9 +292,10 @@ def test_profile_distance_when_both_share(client):
     assert seen["location_label"] == "Naduvannur, Kozhikode"
     assert seen["distance_km"] is not None
     assert 1.0 < seen["distance_km"] < 2.5     # ~1.6 km on the grid
-    # Distance only: the other user's coordinates never leak.
-    assert seen["approx_lat"] is None and seen["approx_lng"] is None
-    assert seen["share_location"] is False
+    # The coarse point is present for the profile mini map,
+    # rounded to the grid -- the exact input never appears.
+    assert seen["approx_lat"] == 11.27 and seen["approx_lng"] == 75.79
+    assert seen["share_location"] is True
 
     # Symmetric: Near viewing Me gets the same distance.
     back = client.get(f"/users/{me_id}", headers=near).json()
@@ -305,9 +311,14 @@ def test_profile_distance_null_cases(client):
     near_id, near = make_user(client, "Near", "near@example.com")
     share(client, near, NEAR)
 
-    # Viewer has no saved point: label still public, distance null.
+    # Viewer has no saved point: label still public, distance
+    # null -- but the owner's coarse point still shows, since
+    # the mini map depends on the owner's opt-in, not the
+    # viewer's.
     seen = client.get(f"/users/{near_id}", headers=me).json()
     assert seen["distance_km"] is None
+    assert seen["approx_lat"] == 11.27 and seen["approx_lng"] == 75.79
+    assert seen["share_location"] is True
 
     # Viewer shares, owner stops sharing: distance null again,
     # and the label (independent) still shows.
@@ -318,4 +329,6 @@ def test_profile_distance_null_cases(client):
     seen = client.get(f"/users/{near_id}", headers=me).json()
     assert seen["distance_km"] is None
     assert seen["location_label"] == "Calicut"
+    # Sharing off: no point, no map.
     assert seen["approx_lat"] is None and seen["approx_lng"] is None
+    assert seen["share_location"] is False
