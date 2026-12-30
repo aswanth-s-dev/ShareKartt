@@ -7,7 +7,7 @@
     <meta name="description" content="ShareKart privacy policy">
     <title>Privacy Policy | ShareKart</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2720%27 fill=%27%231e3a5f%27/%3E%3Ctext x=%2750%27 y=%2768%27 font-size=%2758%27 text-anchor=%27middle%27 fill=%27white%27 font-family=%27sans-serif%27 font-weight=%27bold%27%3ES%3C/text%3E%3C/svg%3E">
-    <link rel="stylesheet" href="css/style.css?v=20261230-password-policy">
+    <link rel="stylesheet" href="css/style.css?v=20261230-profile-location">
     <style>
         .privacy-wrap { max-width: 720px; margin: 0 auto; padding: 32px 20px 64px; line-height: 1.65; }
         .privacy-wrap h1 { margin-bottom: 4px; }
@@ -19,7 +19,7 @@
 <body>
     <main class="privacy-wrap">
         <h1>ShareKart Privacy Policy</h1>
-        <p class="updated">Last updated: 29 December 2026</p>
+        <p class="updated">Last updated: 30 December 2026</p>
 
         <p>ShareKart is a community item-sharing platform built as a college project.
         This policy explains what data ShareKart collects and how it is used.</p>
@@ -31,11 +31,18 @@
             <li>If you sign in with Google: your name, email address, and profile
             picture from your Google account. ShareKart never receives your Google password.</li>
             <li>Content you create: item posts, borrow requests, community memberships,
-            messages with other users, and your profile bio, location, and photo if you add them.</li>
-            <li>Approximate location, only if you turn it on: a rounded area of
-            about 1&nbsp;km (never your exact location), used for the Nearby map
-            and distance sorting. It is off by default, and turning it off
-            deletes the stored area.</li>
+            messages with other users, and your profile bio and photo if you add them.</li>
+            <li>Location label, only if you add one: area/city text you type
+            yourself (for example "Naduvannur, Kozhikode"). This is public:
+            it shows on your profile and on your item cards, like a seller
+            location on a marketplace. Only add an area you are happy for
+            every member to see, not your exact address. Clearing it in
+            your profile removes it.</li>
+            <li>Approximate location point, only if you turn it on: a rounded
+            area of about 1&nbsp;km (never your exact location), used to show
+            roughly how far your items are from other members and for
+            distance sorting. It is off by default, separate from the label
+            above, and turning it off deletes the stored area.</li>
         </ul>
 
         <h2>How we use it</h2>
@@ -43,17 +50,13 @@
             <li>To run your account and let you lend, rent, give away, and borrow items.</li>
             <li>To show your name and profile photo to other users you interact with.</li>
             <li>To track borrow requests, due dates, and returns.</li>
-            <li>If you share your approximate area, to show it on the Nearby
-            map and tell other members roughly how far your items are.</li>
+            <li>If you add a location label, to show it on your profile and
+            item cards. If you share your approximate area point, to tell
+            other members roughly how far your items are.</li>
         </ul>
         <p>ShareKart does not sell your data, does not use it for advertising,
         and does not share it with third parties except the hosting and database
-        providers needed to run the service. One exception to know about: the
-        Nearby map loads map tiles from OpenStreetMap, so your browser asks
-        OpenStreetMap's servers for the map images it displays (this reveals
-        the map area you are viewing and your IP address to them, as with
-        any website image). Your stored approximate area is not sent to
-        OpenStreetMap.</p>
+        providers needed to run the service.</p>
 
         <h2>Data storage and security</h2>
         <p>Data is stored in a PostgreSQL database hosted by Neon, and the app is
@@ -61,8 +64,9 @@
         and passwords are hashed before storage.</p>
 
         <h2>Your choices</h2>
-        <p>You can edit your profile, remove your profile photo, turn off
-        approximate-location sharing (which deletes the stored area), and
+        <p>You can edit your profile, remove your profile photo, clear your
+        location label, turn off approximate-location sharing (which deletes
+        the stored area), and
         delete your posts at any time inside the app. To delete your account and its data,
         contact us at the email below.</p>
 

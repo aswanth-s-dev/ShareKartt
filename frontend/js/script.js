@@ -810,11 +810,14 @@ const TERMS_INFO = {
 // "2h ago", "Yesterday" ... (shared copy for the detail sheet)
 
 /* =========================
-   APPROXIMATE LOCATION (Nearby)
-   Opt-in only, and only ever coarse: coordinates are rounded
-   to a ~1 km grid here AND again on the server before storage.
-   The browser is asked for location only when the user taps a
-   button -- never automatically on page load.
+   PROFILE LOCATION + DISTANCE
+   Location lives on the profile, marketplace-style: a public
+   area/city label the user types (shown on their profile and
+   item cards), plus an optional approximate point for distance
+   sorting. The point is opt-in only and only ever coarse:
+   coordinates are rounded to a ~1 km grid here AND again on
+   the server before storage. The browser is asked for location
+   only when the user taps a button -- never on page load.
 ========================= */
 
 function coarsenCoord(value) {
@@ -833,13 +836,28 @@ function formatDistance(km) {
     return "~" + Number(km).toFixed(1) + " km away";
 }
 
+// OLX-style location line for an item card: owner's public
+// area label and/or approximate distance. Empty string when
+// neither is known, so cards stay uncluttered.
+function locationLineHtml(post) {
+    const label = post.author_location_label;
+    const distance = formatDistance(post.distance_km);
+    if (!label && !distance) { return ""; }
+    return '<p class="post-where"><i data-lucide="map-pin"></i>' +
+        (label ? '<span>' + escapeHtml(label) + '</span>' : '') +
+        (label && distance ? '<span>&middot;</span>' : '') +
+        (distance ? '<span class="distance-badge">' +
+                    escapeHtml(distance) + '</span>' : '') +
+        '</p>';
+}
+
 // Ask the browser for the device location (user tap only).
 // Resolves with the COARSE point; rejects with a readable reason.
 function browserLocation() {
     return new Promise(function (resolve, reject) {
         if (!navigator.geolocation) {
             reject(new Error("This browser does not support location. " +
-                "You can tap the map to pick your area instead."));
+                "You can still add your area on your profile."));
             return;
         }
         navigator.geolocation.getCurrentPosition(
@@ -849,10 +867,10 @@ function browserLocation() {
             },
             function (error) {
                 reject(new Error(error && error.code === 1
-                    ? "Location permission was denied. You can tap the " +
-                      "map to pick your area instead."
-                    : "Could not get your location. You can tap the " +
-                      "map to pick your area instead."));
+                    ? "Location permission was denied. You can still " +
+                      "add your area on your profile."
+                    : "Could not get your location. You can still " +
+                      "add your area on your profile."));
             },
             { timeout: 15000, maximumAge: 300000 });
     });
@@ -1121,6 +1139,20 @@ function openItemDetail(post, trigger, focusRequest) {
                             (post.is_mine ? "Shared by you"
                                           : "Shared by " + escapeHtml(post.author_name)) +
                             ' · ' + escapeHtml(relativeTime(post.created_at)) + '</span></p>' +
+                        (post.author_location_label || formatDistance(post.distance_km)
+                            ? '<p class="note item-location">' +
+                              '<i data-lucide="map-pin"></i><span>' +
+                              (post.author_location_label
+                                  ? escapeHtml(post.author_location_label)
+                                  : '') +
+                              (post.author_location_label &&
+                               formatDistance(post.distance_km)
+                                  ? ' &middot; ' : '') +
+                              (formatDistance(post.distance_km)
+                                  ? escapeHtml(formatDistance(post.distance_km))
+                                  : '') +
+                              '</span></p>'
+                            : '') +
                     '</div>' +
                 '</div>' +
                 '<p class="item-desc">' +
@@ -1443,7 +1475,7 @@ async function authPost(path, body, retry) {
 }
 
 // Pages that need a login
-const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html", "nearby.html"];
+const protectedPages = ["index.html", "communities.html", "messages.html", "profile.html", "tracking.html"];
 const currentPage = window.location.pathname.split("/").pop() || "index.html";
 
 // Talk to the backend. Sends the session cookie, and turns errors
@@ -1891,9 +1923,8 @@ if (feed) {
     /* ----- the "new post" form and the message line (built here, no HTML edits needed) ----- */
 
     // Sort control, integrated with the feed header controls:
-    // a segmented Newest | Nearest choice (Nearby lives in the
-    // sort, not in a separate row below), with the map as a
-    // quiet secondary link on the same line.
+    // a segmented Newest | Nearest choice. Location itself lives
+    // on profiles (label + approximate point), not in a map page.
     feed.insertAdjacentHTML(
         "beforebegin",
         '<div class="feed-toolbar">' +
@@ -1907,8 +1938,6 @@ if (feed) {
                         '<i data-lucide="map-pin"></i><span>Nearest</span></button>' +
                 '</div>' +
             '</div>' +
-            '<a class="map-link" href="nearby.html">' +
-                '<i data-lucide="map"></i><span>Open map</span></a>' +
         '</div>' +
         '<p class="note sort-status" id="nearestStatus" role="status" hidden></p>');
 
@@ -2117,13 +2146,7 @@ if (feed) {
                 postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
-                    '<p class="post-where"><i data-lucide="globe"></i>Public' +
-                        (formatDistance(post.distance_km)
-                            ? ' &middot; <span class="distance-badge">' +
-                              escapeHtml(formatDistance(post.distance_km)) +
-                              '</span>'
-                            : '') +
-                    '</p>' +
+                    locationLineHtml(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
@@ -2250,8 +2273,9 @@ if (feed) {
         } catch (error) {
             toast(error.message, "error");
             setSortStatus(
-                'No location yet. <a href="nearby.html">Pick your area ' +
-                'on the map</a> instead.');
+                'No location yet. Add your area in ' +
+                '<a href="profile.html">your profile</a>, or allow ' +
+                'location permission and tap Nearest again.');
         } finally {
             restore();
             paintSort();
@@ -2701,6 +2725,7 @@ if (communityApp) {
                 postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
+                    locationLineHtml(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
@@ -2719,6 +2744,7 @@ if (communityApp) {
                 postThumbHtml(post, { label: "Request", icon: "hand-helping" }) +
                 '<div class="post-body">' +
                     '<h3>' + escapeHtml(post.title) + '</h3>' +
+                    locationLineHtml(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta">' +
                         avatarHtml(post.author_name, post.author_avatar) +
@@ -3853,8 +3879,6 @@ if (profileApp) {
                 '</div>' +
                 '<label for="pName">Name</label>' +
                 '<input id="pName" type="text" maxlength="100" value="' + escapeHtml(p.name) + '">' +
-                '<label for="pLocation">Where are you? (college, hostel, area)</label>' +
-                '<input id="pLocation" type="text" maxlength="100" value="' + escapeHtml(p.location || "") + '">' +
                 '<label for="pBio">About you</label>' +
                 '<textarea id="pBio" rows="4" maxlength="300" placeholder="A few words so people know who you are">' +
                     escapeHtml(p.bio || "") + '</textarea>' +
@@ -3869,34 +3893,52 @@ if (profileApp) {
     }
 
 
-    // Opt-in approximate location, own profile only. The exact
-    // device location is rounded to a ~1 km grid in the browser
-    // and again on the server; turning it off deletes it.
+    // One Location card, own profile only, marketplace-style:
+    // a public area/city label the user types (shown on their
+    // profile and item cards), plus an optional approximate
+    // point that powers distance badges and Nearest sorting.
+    // The point is rounded to a ~1 km grid in the browser and
+    // again on the server; turning it off deletes it.
     function locationCardHtml(p) {
         if (!p.is_me) { return ""; }
         const on = Boolean(p.share_location);
+        const label = p.location_label || p.location || "";
         return (
             '<section class="location-card">' +
-                '<h2 class="section-title">Nearby map</h2>' +
+                '<h2 class="section-title">Location</h2>' +
+                '<label for="pLocationLabel">Your area (shown publicly)</label>' +
+                '<div class="location-label-row">' +
+                    '<input id="pLocationLabel" type="text" maxlength="80" ' +
+                        'placeholder="e.g. Naduvannur, Kozhikode" ' +
+                        'value="' + escapeHtml(label) + '">' +
+                    '<button type="button" class="mini-btn primary" ' +
+                        'data-act="location-label-save">' +
+                        (label ? 'Update' : 'Add location') + '</button>' +
+                '</div>' +
+                '<p class="note">This is text you choose, like a seller ' +
+                'location on OLX. It appears on your profile and on ' +
+                'your item cards so people know where you are from. ' +
+                'Use your area or city, not your exact address. ' +
+                'Clear it and save to remove it.</p>' +
                 '<p class="note">' + (on
-                    ? 'You are sharing your approximate area (rounded to ' +
-                      'about 1 km). Members near you can see your area on ' +
-                      'the map and how far your items are from them.'
-                    : 'Share your approximate area so nearby members can ' +
-                      'find your items, and you can sort by distance. ' +
-                      'Only a rounded ~1 km area is stored, never your ' +
-                      'exact location.') +
+                    ? 'Distance sharing is on: your approximate area ' +
+                      '(rounded to about 1 km) lets members see roughly ' +
+                      'how far your items are, and lets you sort by ' +
+                      'Nearest. Your exact location is never stored.'
+                    : 'Optional: share your approximate area (rounded ' +
+                      'to about 1 km, never your exact location) so ' +
+                      'members can see roughly how far your items are, ' +
+                      'and you can sort by Nearest.') +
                 '</p>' +
                 '<div class="form-actions">' +
                     (on
                         ? '<button type="button" class="mini-btn" ' +
-                              'data-act="location-off">Stop sharing</button>' +
+                              'data-act="location-off">Stop sharing distance</button>' +
                           '<button type="button" class="mini-btn" ' +
                               'data-act="location-update">Update my area</button>'
-                        : '<button type="button" class="mini-btn primary" ' +
+                        : '<button type="button" class="mini-btn" ' +
                               'data-act="location-on">' +
-                              'Share my approximate location</button>') +
-                    '<a class="mini-btn" href="nearby.html">Open nearby map</a>' +
+                              'Use my current location</button>') +
                 '</div>' +
             '</section>'
         );
@@ -3967,6 +4009,7 @@ if (profileApp) {
                 postThumbHtml(post, info) +
                 '<div class="post-body">' +
                     cardTitle(post) +
+                    locationLineHtml(post) +
                     '<p class="post-desc">' + escapeHtml(post.description || "") + '</p>' +
                     '<div class="post-meta"><span>' + escapeHtml(timeAgo(post.created_at)) + '</span></div>' +
                     '<div class="card-actions">' + main + del + '</div>' +
@@ -3984,9 +4027,17 @@ if (profileApp) {
             ? escapeHtml(p.bio)
             : (p.is_me ? "Add a short bio so people know who you are." : "No bio yet.");
 
-        const details = [];
-        if (p.location) { details.push(escapeHtml(p.location)); }
-        details.push("Member since " + escapeHtml(formatDate(p.member_since)));
+        const details = ["Member since " +
+                         escapeHtml(formatDate(p.member_since))];
+        const label = p.location_label || p.location;
+        const locationLine = label
+            ? '<p class="profile-location"><i data-lucide="map-pin"></i>' +
+              '<span>' + escapeHtml(label) + '</span></p>'
+            : (p.is_me
+                ? '<p class="profile-location muted">' +
+                  '<i data-lucide="map-pin"></i><span>Add your area ' +
+                  'below so people know where you are from.</span></p>'
+                : '');
 
         profileApp.innerHTML =
             noticeHtml() +
@@ -3995,6 +4046,7 @@ if (profileApp) {
                 avatarHtml(p.name, p.avatar, "c-logo c-logo-lg avatar-round") +
                 '<div class="grow">' +
                     '<h1>' + escapeHtml(p.name) + (p.is_me ? '<span class="role-badge">You</span>' : '') + '</h1>' +
+                    locationLine +
                     '<p class="c-meta">' + details.join(' &middot; ') + '</p>' +
                     '<p class="detail-desc">' + bio + '</p>' +
                     (p.is_me && p.email ? '<p class="note">' + escapeHtml(p.email) + ' (only you can see this)</p>' : '') +
@@ -4035,7 +4087,7 @@ if (profileApp) {
     // Re-draw the page (e.g. after choosing a photo) without losing
     // what was typed into the edit form but not saved yet.
     function renderKeepingEdits() {
-        const fields = ["pName", "pLocation", "pBio"];
+        const fields = ["pName", "pBio", "pLocationLabel"];
         const values = {};
         fields.forEach(function (id) {
             const el = document.getElementById(id);
@@ -4108,7 +4160,6 @@ if (profileApp) {
                 method: "PATCH",
                 body: JSON.stringify({
                     name: name,
-                    location: document.getElementById("pLocation").value.trim() || null,
                     bio: document.getElementById("pBio").value.trim() || null
                 })
             });
@@ -4180,6 +4231,26 @@ if (profileApp) {
         }
         if (act === "delete-post") { deletePost(Number(button.dataset.id), button); }
 
+        if (act === "location-label-save") {
+            const input = document.getElementById("pLocationLabel");
+            const restore = setBusy(button, "Saving\u2026");
+            api("/me/profile", {
+                method: "PATCH",
+                body: JSON.stringify({
+                    name: profile.name,
+                    bio: profile.bio || null,
+                    location_label: input.value.trim()
+                })
+            }).then(function (saved) {
+                profile = saved;
+                render();
+                say(saved.location_label
+                    ? "Location saved. It now shows on your profile and items."
+                    : "Location removed.", "success");
+            }).catch(function (error) {
+                toast(error.message, "error");
+            }).finally(restore);
+        }
         if (act === "location-on" || act === "location-update") {
             const restore = setBusy(button, "Locating\u2026");
             browserLocation()
@@ -4194,7 +4265,7 @@ if (profileApp) {
                 .then(function (saved) {
                     Object.assign(profile, saved);
                     render();
-                    say("Approximate location sharing is on.", "success");
+                    say("Distance sharing is on. Members can now see roughly how far your items are.", "success");
                 })
                 .catch(function (error) { toast(error.message, "error"); })
                 .finally(restore);
@@ -4207,8 +4278,9 @@ if (profileApp) {
             }).then(function (saved) {
                 Object.assign(profile, saved);
                 render();
-                say("Location sharing is off and the stored area " +
-                    "was deleted.", "success");
+                say("Distance sharing is off and the stored area " +
+                    "was deleted. Your area label stays until you " +
+                    "clear it above.", "success");
             }).catch(function (error) {
                 toast(error.message, "error");
             }).finally(restore);
@@ -4645,311 +4717,3 @@ if (trackingApp) {
     start();
 }
 
-
-/* =========================
-   10. NEARBY PAGE (nearby.html)
-   Map of opted-in members (Leaflet + OpenStreetMap tiles),
-   nearest first. Location is asked for only on a tap; tapping
-   the map picks an area manually when permission is denied.
-   Only coarse (~1 km) points ever leave the browser.
-========================= */
-
-const nearbyApp = document.getElementById("nearbyApp");
-
-if (nearbyApp) {
-
-    const mapEl = document.getElementById("nearbyMap");
-    const listEl = document.getElementById("nearbyList");
-    const emptyEl = document.getElementById("nearbyEmpty");
-    const countEl = document.getElementById("nearbyCount");
-    const statusEl = document.getElementById("nearbyStatus");
-    const locateBtn = document.getElementById("nearbyLocate");
-    const radiusSelect = document.getElementById("nearbyRadius");
-    const shareToggle = document.getElementById("nearbyShare");
-
-    const DEFAULT_CENTRE = { lat: 11.26, lng: 75.78 };   // Calicut
-    let centre = null;          // coarse search centre, once known
-    let sharing = false;        // opt-in state from the server
-    let users = [];             // from GET /nearby, nearest first
-    let map = null;
-    let markerLayer = null;
-    let centreMarker = null;
-    const markersByUser = {};
-    let loadSeq = 0;            // stale responses must not win
-
-    function setStatus(text) { statusEl.textContent = text || ""; }
-
-    function initMap() {
-        if (!window.L) {
-            mapEl.innerHTML = '<p class="empty-state">The map could ' +
-                'not load. The list below still works once you set ' +
-                'your area.</p>';
-            return;
-        }
-        map = L.map(mapEl).setView(
-            [DEFAULT_CENTRE.lat, DEFAULT_CENTRE.lng], 11);
-        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-            maxZoom: 19,
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-        }).addTo(map);
-        markerLayer = L.layerGroup().addTo(map);
-        // Manual fallback: tap the map to pick your area. This is
-        // also how you search somewhere else without moving.
-        map.on("click", function (event) {
-            setCentre(coarsePoint(event.latlng.lat, event.latlng.lng),
-                      "manual");
-        });
-    }
-
-    function drawCentre() {
-        if (!map || !centre) { return; }
-        if (centreMarker) { centreMarker.remove(); }
-        centreMarker = L.circleMarker([centre.lat, centre.lng], {
-            radius: 8, color: "#1e3a5f", weight: 2,
-            fillColor: "#3b82f6", fillOpacity: 0.7
-        }).addTo(map).bindTooltip("Your approximate area");
-    }
-
-    function markerIcon(user) {
-        const src = safeAvatarSrc(user.avatar);
-        const inner = src
-            ? '<img src="' + escapeHtml(src) + '" alt="">'
-            : '<span>' + escapeHtml(initialsOf(user.name)) + '</span>';
-        return L.divIcon({
-            className: "nearby-marker",
-            html: '<div class="nearby-marker-inner">' + inner + '</div>',
-            iconSize: [40, 40],
-            iconAnchor: [20, 20]
-        });
-    }
-
-    function popupHtml(user) {
-        const items = (user.items || []).map(function (item) {
-            return '<li>' + escapeHtml(item.title) +
-                (item.terms === "rent" && item.price
-                    ? ' &middot; \u20B9' + escapeHtml(item.price) + '/day'
-                    : '') + '</li>';
-        }).join("");
-        return '<div class="nearby-popup">' +
-            '<strong>' + escapeHtml(user.name) + '</strong>' +
-            '<p>' + escapeHtml(formatDistance(user.distance_km) || "") +
-            ' &middot; ' + user.open_item_count +
-            (user.open_item_count === 1 ? " item" : " items") + ' shared</p>' +
-            (items ? '<ul>' + items + '</ul>' : '') +
-            '<a href="profile.html#' + user.user_id + '">View items</a>' +
-            '</div>';
-    }
-
-    function drawMarkers() {
-        if (!map || !markerLayer) { return; }
-        markerLayer.clearLayers();
-        Object.keys(markersByUser).forEach(function (key) {
-            delete markersByUser[key];
-        });
-        users.forEach(function (user) {
-            const marker = L.marker([user.approx_lat, user.approx_lng],
-                                    { icon: markerIcon(user) })
-                .addTo(markerLayer)
-                .bindPopup(popupHtml(user));
-            markersByUser[user.user_id] = marker;
-        });
-    }
-
-    function renderList() {
-        listEl.innerHTML = users.map(function (user) {
-            const itemTitles = (user.items || []).map(function (item) {
-                return escapeHtml(item.title);
-            }).join(", ");
-            return '<article class="nearby-card" data-user-id="' +
-                user.user_id + '" tabindex="0" role="button" ' +
-                'aria-label="Show ' + escapeHtml(user.name) +
-                ' on the map">' +
-                avatarHtml(user.name, user.avatar) +
-                '<div class="grow">' +
-                    '<h3>' + escapeHtml(user.name) + '</h3>' +
-                    '<p class="c-meta">' +
-                        escapeHtml(formatDistance(user.distance_km) || "") +
-                        ' &middot; ' + user.open_item_count +
-                        (user.open_item_count === 1 ? " item" : " items") +
-                    '</p>' +
-                    (itemTitles
-                        ? '<p class="note">' + itemTitles + '</p>' : '') +
-                '</div>' +
-                '<a class="mini-btn" href="profile.html#' + user.user_id +
-                    '">View items</a>' +
-            '</article>';
-        }).join("");
-
-        countEl.textContent = centre
-            ? users.length + (users.length === 1 ? " member" : " members") +
-              " within " + radiusSelect.value + " km"
-            : "";
-        emptyEl.hidden = users.length !== 0;
-        if (!users.length) {
-            emptyEl.textContent = centre
-                ? "Nobody sharing their area within " +
-                  radiusSelect.value + " km yet. Try a wider radius, " +
-                  "or invite your community to turn sharing on."
-                : "Tap \u201CUse my location\u201D, or tap the map to " +
-                  "pick your area, to see members near you.";
-        }
-        renderIcons();
-    }
-
-    async function loadNearby() {
-        if (!centre) { users = []; drawMarkers(); renderList(); return; }
-        const seq = ++loadSeq;
-        const params = new URLSearchParams({
-            lat: String(centre.lat),
-            lng: String(centre.lng),
-            radius_km: radiusSelect.value,
-            limit: "50"
-        });
-        try {
-            const data = await api("/nearby?" + params.toString());
-            if (seq !== loadSeq) { return; }
-            users = data || [];
-        } catch (error) {
-            if (seq !== loadSeq) { return; }
-            users = [];
-            showLoadError(listEl, error.message, loadNearby);
-            emptyEl.hidden = true;
-            countEl.textContent = "";
-            drawMarkers();
-            return;
-        }
-        drawMarkers();
-        renderList();
-    }
-
-    // A new centre (device, saved, or map tap). If sharing is on,
-    // the coarse point is saved; otherwise it only searches.
-    async function setCentre(point, source) {
-        centre = point;
-        if (map) { map.setView([point.lat, point.lng],
-                               Math.max(map.getZoom(), 11)); }
-        drawCentre();
-        if (sharing) {
-            try {
-                await api("/me/location", {
-                    method: "PUT",
-                    body: JSON.stringify({ share: true,
-                                           lat: point.lat,
-                                           lng: point.lng })
-                });
-                setStatus("Sharing your approximate area. " +
-                          "Only a rounded ~1 km area is stored.");
-            } catch (error) {
-                toast(error.message, "error");
-            }
-        } else if (source === "manual") {
-            setStatus("Showing members near the area you tapped. " +
-                      "Turn on sharing to appear on the map yourself.");
-        }
-        loadNearby();
-    }
-
-    locateBtn.addEventListener("click", async function () {
-        const restore = setBusy(locateBtn, "Locating\u2026");
-        try {
-            const point = await browserLocation();
-            await setCentre(point, "device");
-        } catch (error) {
-            toast(error.message, "error");
-            setStatus("Location unavailable. Tap the map to pick " +
-                      "your area instead.");
-        } finally {
-            restore();
-        }
-    });
-
-    radiusSelect.addEventListener("change", loadNearby);
-
-    shareToggle.addEventListener("change", async function () {
-        if (shareToggle.checked) {
-            // Turning sharing on needs a point: current centre, or
-            // ask the browser now (this toggle is the tap).
-            try {
-                const point = centre || await browserLocation();
-                await api("/me/location", {
-                    method: "PUT",
-                    body: JSON.stringify({ share: true,
-                                           lat: point.lat,
-                                           lng: point.lng })
-                });
-                sharing = true;
-                setStatus("Sharing your approximate area. " +
-                          "Only a rounded ~1 km area is stored.");
-                if (!centre) { await setCentre(point, "device"); }
-            } catch (error) {
-                shareToggle.checked = false;
-                toast(error.message, "error");
-                setStatus("Sharing is still off. Tap the map to " +
-                          "pick your area, then turn sharing on.");
-            }
-        } else {
-            try {
-                await api("/me/location", {
-                    method: "PUT",
-                    body: JSON.stringify({ share: false })
-                });
-                sharing = false;
-                setStatus("Sharing is off and the stored area " +
-                          "was deleted.");
-                loadNearby();
-            } catch (error) {
-                shareToggle.checked = true;
-                toast(error.message, "error");
-            }
-        }
-    });
-
-    // List <-> map sync: clicking a card pans to its marker.
-    function focusUser(userId) {
-        const user = users.find(function (u) { return u.user_id === userId; });
-        const marker = markersByUser[userId];
-        if (user && map && marker) {
-            map.setView([user.approx_lat, user.approx_lng],
-                        Math.max(map.getZoom(), 13));
-            marker.openPopup();
-        }
-    }
-    listEl.addEventListener("click", function (event) {
-        if (event.target.closest("a")) { return; }
-        const card = event.target.closest(".nearby-card");
-        if (card) { focusUser(Number(card.dataset.userId)); }
-    });
-    listEl.addEventListener("keydown", function (event) {
-        if (event.key !== "Enter" && event.key !== " ") { return; }
-        const card = event.target.closest(".nearby-card");
-        if (card) {
-            event.preventDefault();
-            focusUser(Number(card.dataset.userId));
-        }
-    });
-
-    async function start() {
-        initMap();
-        renderList();
-        try {
-            const saved = await api("/me/location");
-            if (saved && saved.share_location) {
-                sharing = true;
-                shareToggle.checked = true;
-                centre = { lat: saved.approx_lat, lng: saved.approx_lng };
-                if (map) { map.setView([centre.lat, centre.lng], 12); }
-                drawCentre();
-                setStatus("Sharing your approximate area.");
-                loadNearby();
-            } else {
-                setStatus("Sharing is off. Tap \u201CUse my " +
-                          "location\u201D or tap the map to explore.");
-            }
-        } catch (error) {
-            setStatus(error.message);
-        }
-        renderIcons();
-    }
-
-    start();
-}

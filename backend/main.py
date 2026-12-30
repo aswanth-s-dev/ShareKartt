@@ -995,7 +995,7 @@ def validate_post_images(data):
 
 
 # ---------------------------------------------------------
-# Approximate location (Nearby map)
+# Profile location + approximate distance
 #
 # Privacy rules, enforced here on the server because anything
 # the browser sends can be faked:
@@ -1119,6 +1119,21 @@ def avatars_for(db, user_ids):
     return {user_id: avatar for user_id, avatar in rows}
 
 
+def author_card_info_for(db, user_ids):
+    """{user_id: (avatar, location_label)} in ONE query, so item
+    cards get both profile bits without an extra round-trip."""
+    ids = {uid for uid in user_ids if uid is not None}
+    if not ids:
+        return {}
+    rows = (db.query(models.UserProfile.user_id,
+                     models.UserProfile.avatar,
+                     models.UserProfile.location)
+              .filter(models.UserProfile.user_id.in_(ids))
+              .all())
+    return {user_id: (avatar, label)
+            for user_id, avatar, label in rows}
+
+
 def post_to_dict(p, viewer=None, db=None, facts=None):
     data = {
         "id": p.id,
@@ -1141,6 +1156,7 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
         "i_offered": False,
         "i_requested": False,
         "distance_km": None,
+        "author_location_label": None,  # filled below / in bulk
     }
     # Extra facts that depend on WHO is looking at the post.
     # For a single post we can query them directly; for a list,
@@ -1150,8 +1166,13 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
     if facts is not None:
         data.update(facts)
     elif db is not None:
-        # Single post: one extra lookup for the author's photo.
-        data["author_avatar"] = avatar_for(db, p.author_id)
+        # Single post: one extra lookup for the author's profile
+        # bits shown on the card (photo + public location label).
+        author_profile = db.get(models.UserProfile, p.author_id)
+        data["author_avatar"] = (author_profile.avatar
+                                 if author_profile else None)
+        data["author_location_label"] = (author_profile.location
+                                         if author_profile else None)
         if viewer is not None:
             data["is_mine"] = p.author_id == viewer.id
             if p.kind == "request":
@@ -1210,17 +1231,19 @@ def posts_to_dict(posts, viewer, db, distances=None):
             ).all()
         }
 
-    # Author photos for the whole page in one more grouped query.
-    author_avatars = avatars_for(db, [p.author_id for p in posts])
+    # Author photos + location labels for the whole page in one
+    # grouped query.
+    author_info = author_card_info_for(db, [p.author_id for p in posts])
 
     return [
         post_to_dict(p, facts={
-            "author_avatar": author_avatars.get(p.author_id),
+            "author_avatar": author_info.get(p.author_id, (None, None))[0],
             "is_mine": p.author_id == viewer.id,
             "offer_count": offer_counts.get(p.id, 0),
             "i_offered": p.id in i_offered_ids,
             "i_requested": p.id in i_requested_ids,
             "distance_km": (distances or {}).get(p.author_id),
+            "author_location_label": author_info.get(p.author_id, (None, None))[1],
         })
         for p in posts
     ]
@@ -1271,6 +1294,11 @@ def list_posts(terms: str | None = Query(None, pattern="^(lend|rent|giveaway)$")
     centre = None
     if sort == "nearest" or lat is not None or lng is not None:
         centre = resolve_centre(db, current_user, lat, lng)
+    else:
+        # Newest sort still shows distance badges when the viewer
+        # has a saved approximate point (OLX-style card info);
+        # ordering stays newest-first.
+        centre = saved_point(db, current_user.id)
     # First page of the feed is the hot read; serve repeats from
     # the TTL cache. The key includes the viewer because the
     # payload carries viewer-specific fields (is_mine/i_requested),
@@ -2272,6 +2300,7 @@ def profile_to_dict(user, viewer, db):
         "avatar": profile.avatar if profile else None,
         "bio": profile.bio if profile else None,
         "location": profile.location if profile else None,
+        "location_label": profile.location if profile else None,
         "member_since": user.created_at,
         "is_me": is_me,
         "email": user.email if is_me else None,
@@ -2314,7 +2343,13 @@ def update_profile(data: schemas.ProfileUpdate,
         db.add(profile)
 
     profile.bio = (data.bio or "").strip() or None
-    profile.location = (data.location or "").strip() or None
+    # Public location label: accept either field name, collapse
+    # whitespace, empty clears it. Length is capped in the
+    # schema; it is plain text and escaped wherever rendered.
+    raw_label = (data.location_label if data.location_label is not None
+                 else data.location)
+    if raw_label is not None:   # omitted = leave the label as-is
+        profile.location = " ".join(raw_label.split()) or None
 
     db.commit()
     db.refresh(current_user)
@@ -2455,6 +2490,7 @@ def nearby_users(lat: float | None = Query(None, ge=-90, le=90),
         "user_id": user.id,
         "name": user.name,
         "avatar": profile.avatar,
+        "location_label": profile.location,
         "approx_lat": profile.approx_lat,
         "approx_lng": profile.approx_lng,
         "distance_km": round(distance, 1),

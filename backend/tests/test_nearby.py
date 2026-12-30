@@ -1,4 +1,5 @@
-"""Nearby map: opt-in approximate location, distance sorting.
+"""Profile location: public label, opt-in approximate point,
+distance sorting (the map UI was removed; GET /nearby remains).
 
 Privacy properties under test: only coarse (~1 km grid)
 coordinates are ever stored or returned, opt-out deletes,
@@ -155,10 +156,14 @@ def test_feed_nearest_sort_and_distance(client):
     assert by_title["Hidden item"]["distance_km"] is None
     assert by_title["My item"]["distance_km"] is None
 
-    # Default feed is unchanged: newest first, no distances.
+    # Default feed: newest first, but distance badges still show
+    # because the viewer has a saved approximate point.
     newest = client.get("/posts", headers=me).json()
     assert newest[0]["title"] == "My item"
-    assert all(p["distance_km"] is None for p in newest)
+    by_title = {p["title"]: p for p in newest}
+    assert by_title["Near item"]["distance_km"] is not None
+    assert by_title["Hidden item"]["distance_km"] is None
+    assert by_title["My item"]["distance_km"] is None
 
 
 def test_feed_nearest_needs_a_centre(client):
@@ -194,3 +199,77 @@ def test_feed_cache_isolated_by_centre_and_viewer(client):
     plain = client.get("/posts", headers=other).json()
     assert plain[0]["distance_km"] is None
     assert plain[0]["is_mine"] is False
+
+
+def set_label(client, headers, name, label):
+    return client.patch("/me/profile", headers=headers, json={
+        "name": name, "location_label": label})
+
+
+def test_location_label_crud_and_public_profile(client):
+    me_id, me = make_user(client, "Me", "me@example.com")
+    # Starts empty everywhere.
+    own = client.get(f"/users/{me_id}", headers=me).json()
+    assert own["location_label"] is None and own["location"] is None
+
+    saved = set_label(client, me, "Me", "  Naduvannur,   Kozhikode ")
+    assert saved.status_code == 200, saved.text
+    # Whitespace collapsed; both field names carry the same value.
+    assert saved.json()["location_label"] == "Naduvannur, Kozhikode"
+    assert saved.json()["location"] == "Naduvannur, Kozhikode"
+
+    # Public: another member sees the label on the profile.
+    _, other = make_user(client, "Other", "other@example.com")
+    seen = client.get(f"/users/{me_id}", headers=other).json()
+    assert seen["location_label"] == "Naduvannur, Kozhikode"
+
+    # Omitting the label in a profile edit leaves it unchanged...
+    renamed = client.patch("/me/profile", headers=me, json={
+        "name": "Me Renamed", "bio": "hi"}).json()
+    assert renamed["location_label"] == "Naduvannur, Kozhikode"
+    # ...the original `location` field name still works...
+    legacy = client.patch("/me/profile", headers=me, json={
+        "name": "Me Renamed", "location": "Calicut"}).json()
+    assert legacy["location_label"] == "Calicut"
+    # ...and an empty string clears it.
+    cleared = set_label(client, me, "Me Renamed", "   ").json()
+    assert cleared["location_label"] is None
+
+
+def test_location_label_validation_and_escaping_payload(client):
+    _, me = make_user(client, "Me", "me@example.com")
+    # Over the 80-char cap: 422, nothing stored.
+    too_long = set_label(client, me, "Me", "x" * 81)
+    assert too_long.status_code == 422
+    ok = set_label(client, me, "Me", "x" * 80)
+    assert ok.status_code == 200
+    # HTML in the label is stored/returned as plain text; the
+    # frontend escapes it on render (escapeHtml everywhere the
+    # label is drawn), so it can never become markup.
+    payload = '<img src=x onerror="alert(1)">'
+    saved = set_label(client, me, "Me", payload)
+    assert saved.status_code == 200
+    assert saved.json()["location_label"] == payload
+
+
+def test_cards_carry_author_location_label(client):
+    _, me = make_user(client, "Me", "me@example.com")
+    set_label(client, me, "Me", "Naduvannur, Kozhikode")
+    make_post(client, me, title="Labelled drill")
+    _, other = make_user(client, "Other", "other@example.com")
+    make_post(client, other, title="Unlabelled ladder")
+
+    feed = client.get("/posts", headers=other).json()
+    by_title = {p["title"]: p for p in feed}
+    assert by_title["Labelled drill"]["author_location_label"] == \
+        "Naduvannur, Kozhikode"
+    assert by_title["Unlabelled ladder"]["author_location_label"] is None
+
+    # Single-post responses carry it too (detail sheet source),
+    # and so do the author's profile item lists.
+    created = make_post(client, me, title="Second drill")
+    assert created["author_location_label"] == "Naduvannur, Kozhikode"
+    me_id = client.get("/me", headers=me).json()["id"]
+    mine = client.get(f"/users/{me_id}/posts", headers=other).json()
+    assert all(p["author_location_label"] == "Naduvannur, Kozhikode"
+               for p in mine)

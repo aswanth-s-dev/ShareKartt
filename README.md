@@ -165,37 +165,52 @@ object storage (S3/Cloudinary) with URLs in the same columns. There
 is no image moderation yet; that is future work before any public
 launch beyond a college demo.
 
-## Nearby map and distance sorting
+## Profile location and distance sorting
 
-Members can opt in to sharing an **approximate** location so others
-can find items near them. Privacy is enforced on the server, not
-just promised in the UI:
+Location lives on the **profile**, marketplace-style (like a seller
+location on OLX) — there is no map page and no Nearby tab. Two
+separate things, both user-controlled:
 
-- **Off by default, opt-in only.** Nothing is stored until the user
-  turns sharing on (Nearby page toggle or profile card). The
-  browser is asked for device location only on a tap, never on
-  page load. If permission is denied, tapping the map picks an
-  area manually.
-- **Coarse only.** Coordinates are rounded to 2 decimal places
-  (a ~1 km grid) in the browser and again on the server before
-  storage (`user_profiles.approx_lat/approx_lng`). Exact device
-  coordinates are never stored and never returned by any endpoint.
-  Turning sharing off **deletes** the stored point.
-- **Caller coordinates are not stored.** `GET /nearby?lat=&lng=` and
-  the feed's `sort=nearest` coarsen the caller's point the same way
-  and use it only for that request; without coordinates they fall
-  back to the caller's saved point, and with neither they return
-  422 rather than guessing.
-- **Distances are haversine** on the coarse points, rounded to
-  0.1 km ("~2.3 km away") — approximate by design. A bounding-box
-  prefilter keeps the Python haversine off the whole table.
-  `GET /nearby` returns opted-in users (never the caller) with
-  coarse point, distance, open-item count and up to 3 item
-  summaries; radius is bounded to 50 km. Feed cards carry
-  `distance_km` when known; owners without a shared area sort last.
-- **Map:** Leaflet 1.9.4 (pinned + SRI) with OpenStreetMap tiles —
-  free, no API key. Tile requests go from the browser to
-  OpenStreetMap (noted in the privacy policy).
+- **Location label (public text).** The user types an area/city
+  ("Naduvannur, Kozhikode") in Profile → Location. It is stored in
+  `user_profiles.location` (the original column, reused — no duplicate
+  column), validated to at most 80 characters with whitespace
+  collapsed, exposed as `location_label` on profile payloads and
+  `author_location_label` on post payloads, and escaped wherever it
+  is rendered. It shows with a pin icon on the public profile, on
+  item cards (home, community, profile) and in the item detail
+  sheet. Empty means nothing is shown — no clutter. Clearing the
+  field removes it; omitting it from `PATCH /me/profile` leaves it
+  unchanged.
+- **Approximate point (opt-in, for distance).** "Use my current
+  location" in the same card shares a coarse point so cards can show
+  "~2.3 km away" and the feed can sort Nearest. Privacy is enforced
+  on the server, not just promised in the UI:
+  - **Off by default, opt-in only.** Nothing is stored until the user
+    turns sharing on. The browser is asked for device location only
+    on a tap, never on page load.
+  - **Coarse only.** Coordinates are rounded to 2 decimal places
+    (a ~1 km grid) in the browser and again on the server before
+    storage (`user_profiles.approx_lat/approx_lng`). Exact device
+    coordinates are never stored and never returned by any endpoint.
+    Turning sharing off **deletes** the stored point. The label is
+    independent: turning distance sharing off does not clear it.
+  - **Caller coordinates are not stored.** The feed's
+    `sort=nearest` coarsens the caller's point the same way and uses
+    it only for that request; without coordinates it falls back to
+    the caller's saved point, and with neither it returns 422 rather
+    than guessing. On the default Newest sort, a saved point still
+    produces distance badges on cards (ordering unchanged).
+  - **Distances are haversine** on the coarse points, rounded to
+    0.1 km — approximate by design. Owners without a shared area
+    sort last under Nearest.
+
+`GET /nearby` remains as an API (opted-in users near a point, with
+coarse point, distance, location label and item summaries) even
+though the map UI was removed: the distance machinery is the same,
+keeping it costs nothing, and a future client can build on it. The
+Leaflet/OpenStreetMap dependency went with the map page.
+
 - **Scale-up path:** PostGIS `geography` column + GiST index and
   `ST_DWithin`/`ST_Distance` server-side, replacing the
   bounding-box + Python haversine. The API shape would not change.
@@ -340,7 +355,7 @@ token; cookie-authenticated mutations also need the
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
 | Chat        | `GET/POST /requests/{id}/messages`, `GET/POST /offers/{id}/messages` |
 | Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `PUT /me/avatar`, `POST /me/password`, `GET /users/{id}/posts` |
-| Nearby      | `GET/PUT /me/location`, `GET /nearby?lat=&lng=&radius_km=`, `GET /posts?sort=nearest&lat=&lng=` |
+| Location    | `PATCH /me/profile` (`location_label`), `GET/PUT /me/location`, `GET /nearby?lat=&lng=&radius_km=`, `GET /posts?sort=nearest&lat=&lng=` |
 
 Full interactive documentation is at `/docs` on the running API.
 

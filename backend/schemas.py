@@ -126,6 +126,10 @@ class PostOut(BaseModel):
     # a location (sort=nearest) and the owner opted in to sharing
     # theirs. Null otherwise; never derived from exact coordinates.
     distance_km: Optional[float] = None
+    # Owner's public, user-chosen location label (e.g.
+    # "Naduvannur, Kozhikode"), like a marketplace seller
+    # location. Plain text the owner typed; null if not set.
+    author_location_label: Optional[str] = None
 
 class PostImageOut(BaseModel):
     # Full-size item photo (data URL), fetched only when the detail
@@ -264,7 +268,12 @@ class OfferThreadOut(BaseModel):
 class ProfileUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     bio: Optional[str] = Field(default=None, max_length=300)
-    location: Optional[str] = Field(default=None, max_length=100)
+    # Public location label shown on the profile and item cards
+    # (area/city text the user chooses, OLX-style). `location`
+    # is the original field name; `location_label` is the same
+    # thing under its clearer name -- either may be sent.
+    location: Optional[str] = Field(default=None, max_length=80)
+    location_label: Optional[str] = Field(default=None, max_length=80)
 
 class ProfileOut(BaseModel):
     id: int
@@ -272,6 +281,9 @@ class ProfileOut(BaseModel):
     avatar: Optional[str] = None
     bio: Optional[str]
     location: Optional[str]
+    # Same value as `location`, named for what it is: the
+    # public area/city label the user chose to show.
+    location_label: Optional[str] = None
     member_since: datetime
     is_me: bool
     email: Optional[str] = None      # only filled in on your own profile
@@ -324,6 +336,7 @@ class NearbyUserOut(BaseModel):
     user_id: int
     name: str
     avatar: Optional[str] = None
+    location_label: Optional[str] = None
     # Coarse (~1 km grid) point the user opted in to sharing, and
     # the approximate distance from the caller's coarse point.
     approx_lat: float

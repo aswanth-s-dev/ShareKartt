@@ -1105,34 +1105,16 @@ a.mini-btn {
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
 }
 
-.segment:focus-visible,
-.map-link:focus-visible {
+.segment:focus-visible {
     outline: 2px solid var(--primary);
     outline-offset: 2px;
 }
-
-.map-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 36px;
-    padding: 6px 10px;
-    border-radius: 999px;
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--primary);
-    text-decoration: none;
-}
-
-.map-link:hover { background: var(--background); }
-.map-link svg { width: 16px; height: 16px; }
 
 .sort-status { margin: -6px 0 12px; }
 
 @media (max-width: 480px) {
     .feed-toolbar { gap: 6px 8px; }
     .segment { padding: 6px 11px; font-size: 13px; }
-    .map-link { padding: 6px 6px; font-size: 13px; }
 }
 
 .distance-badge {
@@ -1183,119 +1165,51 @@ a.mini-btn {
     box-shadow: 0 0 0 3px rgba(100, 116, 139, 0.12);
 }
 
-.nearby-controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px 16px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    margin-bottom: 16px;
-}
-
-.nearby-controls .mini-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-}
-
-.nearby-controls .mini-btn svg { width: 16px; height: 16px; }
-
-.nearby-radius,
-.nearby-share {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 14px;
+/* Profile Location card: public area label + distance sharing */
+.location-card label[for="pLocationLabel"] {
+    display: block;
+    margin: 6px 0;
+    font-size: 13px;
     font-weight: 600;
-}
-
-.nearby-radius select {
-    padding: 8px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
     color: var(--text);
 }
-
-.nearby-share input {
-    width: 20px;
-    height: 20px;
-    accent-color: #1e3a5f;
-}
-
-.nearby-privacy,
-#nearbyStatus { flex-basis: 100%; margin: 0; }
-
-.nearby-layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
-    gap: 16px;
-    align-items: start;
-}
-
-.nearby-map {
-    height: 520px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    overflow: hidden;
-    z-index: 0;
-}
-
-.nearby-list-wrap { min-width: 0; }
-
-.nearby-card {
+.location-label-row {
     display: flex;
-    align-items: center;
-    gap: 12px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px 14px;
-    margin-bottom: 10px;
-    cursor: pointer;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
 }
-
-.nearby-card:hover,
-.nearby-card:focus-visible {
-    border-color: #1e3a5f;
+.location-label-row input {
+    flex: 1 1 220px;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 16px;   /* 16px stops iOS zooming on focus */
+    color: var(--text);
     outline: none;
 }
-
-.nearby-card h3 { font-size: 16px; margin: 0 0 2px; }
-.nearby-card .grow { flex: 1; min-width: 0; }
-.nearby-card .mini-btn { text-decoration: none; white-space: nowrap; }
-
-.nearby-marker { background: none; border: none; }
-
-.nearby-marker-inner {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    border: 2px solid #ffffff;
-    background: #1e3a5f;
-    color: #ffffff;
+.location-label-row input:focus {
+    border-color: var(--focus);
+    box-shadow: 0 0 0 3px rgba(100, 116, 139, 0.12);
+}
+.profile-location {
     display: flex;
     align-items: center;
-    justify-content: center;
-    font-weight: 700;
+    gap: 5px;
+    margin: 4px 0 2px;
     font-size: 14px;
-    overflow: hidden;
-    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.35);
+    font-weight: 600;
+    color: var(--text);
 }
-
-.nearby-marker-inner img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
+.profile-location svg { width: 15px; height: 15px; flex-shrink: 0; }
+.profile-location.muted { font-weight: 400; color: var(--secondary); }
+.item-location {
+    display: flex;
+    align-items: center;
+    gap: 5px;
 }
-
-.nearby-popup p { margin: 4px 0; }
-.nearby-popup ul { margin: 4px 0 8px 16px; }
-
-@media (max-width: 900px) {
-    .nearby-layout { grid-template-columns: minmax(0, 1fr); }
-    .nearby-map { height: 360px; }
-}
+.item-location svg { width: 14px; height: 14px; flex-shrink: 0; }

@@ -145,9 +145,13 @@ class UserProfile(Base):
 
     user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
     bio = Column(Text)
+    # Public location label: area/city text the user chooses to
+    # show on their profile and item cards (e.g. "Naduvannur,
+    # Kozhikode"). Free text, validated to <=80 chars on write;
+    # escaped on render. Not coordinates -- see approx_lat/lng.
     location = Column(String(100))
     avatar = Column(Text)   # profile picture: small data URL (upload) or https URL (Google)
-    # Opt-in approximate location for the Nearby map. Only ever a
+    # Opt-in approximate location for distance sorting. Only ever a
     # coarse (~1 km grid) point: the server rounds coordinates to
     # 2 decimal places before storing, and turning sharing off
     # deletes them. Exact device coordinates are never stored.
