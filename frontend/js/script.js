@@ -2231,7 +2231,9 @@ if (feed) {
 
         emptyState.textContent = searchText.trim() || activeType !== "all"
             ? "No items match your search or filter. Try clearing the search."
-            : "Nothing shared yet. Tap Post to share the first item, or join a community to see items shared there.";
+            : (window.matchMedia("(max-width: 900px)").matches
+                ? "Nothing shared yet. Tap + to share the first item, or join a community to see items shared there."
+                : "Nothing shared yet. Tap Post to share the first item, or join a community to see items shared there.");
         emptyState.hidden = posts.length !== 0;
 
         resultCount.textContent =
@@ -4204,10 +4206,13 @@ if (profileApp) {
         const distance = p.is_me ? null : formatDistance(p.distance_km);
         const locationLine = (label || distance)
             ? '<p class="profile-location"><i data-lucide="map-pin"></i>' +
-              '<span>' + [label ? escapeHtml(label) : "",
-                          distance ? '<span class="distance-badge">' +
-                                     escapeHtml(distance) + '</span>' : ""]
-                  .filter(Boolean).join(" &middot; ") + '</span></p>'
+              '<span>' + escapeHtml(label || "") +
+              (distance
+                  ? (label ? ' <span class="distance-badge">&middot;&nbsp;' +
+                             escapeHtml(distance) + '</span>'
+                           : '<span class="distance-badge">' +
+                             escapeHtml(distance) + '</span>')
+                  : "") + '</span></p>'
             : (p.is_me
                 ? '<p class="profile-location muted">' +
                   '<i data-lucide="map-pin"></i><span>Add your area ' +

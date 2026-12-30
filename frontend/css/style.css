@@ -182,14 +182,15 @@ body {
 .password-toggle {
     position: absolute;
 
-    right: 12px;
+    right: 2px;
 
     display: flex;
     align-items: center;
     justify-content: center;
 
-    width: 30px;
-    height: 30px;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
 
     padding: 0;
 
@@ -278,7 +279,16 @@ body {
 
 .register-link p {
     font-size: 14px;
+    line-height: 1.5;
     color: var(--secondary);
+}
+
+.register-link p + p {
+    margin-top: 10px;
+}
+
+.register-link a {
+    white-space: nowrap;
 }
 
 .register-link a {
@@ -464,8 +474,16 @@ button[aria-busy="true"] {
     padding: 0 22px;
 }
 
-/* Search clear (x) button, injected by script.js */
+/* Search clear (x) button, injected by script.js.
+   Hide the browser's own cancel (x) so there is only one. */
 .search input { padding-right: 44px; }
+
+.search input::-webkit-search-cancel-button,
+.search input::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+    display: none;
+}
 
 .search-clear {
     position: absolute;

@@ -136,7 +136,7 @@
 
 .detail-head .grow {
     flex: 1;
-    min-width: 200px;
+    min-width: min(200px, 100%);
 }
 
 .detail-head h1 {
@@ -150,6 +150,12 @@
     font-size: 14px;
     line-height: 1.5;
     color: var(--secondary);
+    overflow-wrap: anywhere;
+}
+
+.detail-head h1,
+.c-desc {
+    overflow-wrap: anywhere;
 }
 
 .tabs {
@@ -495,6 +501,7 @@
 
 .thread-form input {
     flex: 1;
+    min-width: 0;
     height: 44px;
     padding: 0 16px;
 
@@ -513,6 +520,8 @@
 }
 
 .thread-form button {
+    flex-shrink: 0;
+    min-height: 44px;
     border: none;
     cursor: pointer;
 }
@@ -523,11 +532,17 @@
         display: block;
         height: auto;
         border: none;
+        background: var(--background);
     }
 
     .chat-list {
         padding-bottom: 96px;
         border-right: none;
+    }
+
+    .chat-list-head,
+    .conv {
+        background: var(--surface);
     }
 
     .chat-thread {
@@ -557,9 +572,6 @@
         padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     }
 
-    .tabs .post-button {
-        display: inline-flex;
-    }
 }
 
 
@@ -739,16 +751,16 @@ button.post-button {
 
 @media (max-width: 900px) {
 
-    /* Tab row stays on one line: tabs on the left, button on the right */
+    /* Tabs wrap: three tabs on row one, New offer/request drops
+       to its own row (right-aligned) instead of being clipped
+       off-screen -- a nowrap row stretched the whole page. */
     .tabs {
-        flex-wrap: nowrap;
+        flex-wrap: wrap;
         gap: 4px;
-        overflow-x: auto;   /* narrow phones: scroll tabs, not the page */
-        scrollbar-width: none;
     }
 
     .tab {
-        padding: 10px 10px;
+        padding: 10px 8px;
         white-space: nowrap;
     }
 
@@ -809,7 +821,7 @@ a.mini-btn {
 
 .profile-card .grow {
     flex: 1;
-    min-width: 220px;
+    min-width: min(220px, 100%);
 }
 
 .profile-card h1 {
@@ -901,7 +913,7 @@ a.mini-btn {
 
 .track-head .grow {
     flex: 1;
-    min-width: 200px;
+    min-width: min(200px, 100%);
 }
 
 .track-head h2 {
@@ -1124,6 +1136,7 @@ a.mini-btn {
 .distance-badge {
     font-weight: 600;
     color: #1e3a5f;
+    white-space: nowrap;
 }
 
 .location-card {
