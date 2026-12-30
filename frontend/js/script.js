@@ -843,12 +843,14 @@ function locationLineHtml(post) {
     const label = post.author_location_label;
     const distance = formatDistance(post.distance_km);
     if (!label && !distance) { return ""; }
+    // One flowing text span so label + distance wrap like a
+    // sentence instead of flex children jumping to the edges.
+    const text = [label ? escapeHtml(label) : "",
+                  distance ? '<span class="distance-badge">' +
+                             escapeHtml(distance) + '</span>' : ""]
+        .filter(Boolean).join(" &middot; ");
     return '<p class="post-where"><i data-lucide="map-pin"></i>' +
-        (label ? '<span>' + escapeHtml(label) + '</span>' : '') +
-        (label && distance ? '<span>&middot;</span>' : '') +
-        (distance ? '<span class="distance-badge">' +
-                    escapeHtml(distance) + '</span>' : '') +
-        '</p>';
+        '<span>' + text + '</span></p>';
 }
 
 // Ask the browser for the device location (user tap only).
@@ -4145,11 +4147,10 @@ if (profileApp) {
         const distance = p.is_me ? null : formatDistance(p.distance_km);
         const locationLine = (label || distance)
             ? '<p class="profile-location"><i data-lucide="map-pin"></i>' +
-              (label ? '<span>' + escapeHtml(label) + '</span>' : '') +
-              (label && distance ? '<span>&middot;</span>' : '') +
-              (distance ? '<span class="distance-badge">' +
-                          escapeHtml(distance) + '</span>' : '') +
-              '</p>'
+              '<span>' + [label ? escapeHtml(label) : "",
+                          distance ? '<span class="distance-badge">' +
+                                     escapeHtml(distance) + '</span>' : ""]
+                  .filter(Boolean).join(" &middot; ") + '</span></p>'
             : (p.is_me
                 ? '<p class="profile-location muted">' +
                   '<i data-lucide="map-pin"></i><span>Add your area ' +
