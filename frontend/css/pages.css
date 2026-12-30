@@ -1213,3 +1213,42 @@ a.mini-btn {
     gap: 5px;
 }
 .item-location svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+/* Account settings: one quiet collapsed row at the bottom of
+   your own profile; password form lives inside, closed by
+   default so the profile stays a public profile. */
+.account-settings {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin: 24px 0 16px;
+}
+.account-settings summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 16px;
+    font-weight: 600;
+    cursor: pointer;
+    list-style: none;
+    min-height: 44px;
+    box-sizing: border-box;
+}
+.account-settings summary::-webkit-details-marker { display: none; }
+.account-settings summary svg {
+    width: 18px;
+    height: 18px;
+    transition: transform 0.15s ease;
+}
+.account-settings[open ] summary svg { transform: rotate(180deg); }
+.account-settings-body {
+    padding: 0 16px 16px;
+    border-top: 1px solid var(--border);
+}
+.account-settings-body h3 {
+    margin: 14px 0 4px;
+    font-size: 15px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .account-settings summary svg { transition: none; }
+}

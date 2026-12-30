@@ -3812,6 +3812,7 @@ if (profileApp) {
     let profile = null;     // whose profile is open: from GET /users/{id}
     let posts = [];         // their public posts: from GET /users/{id}/posts
     let editing = false;
+    let accountOpen = false;
     let notice = { text: "", type: "" };
     // Photo chosen in the edit form but not saved yet:
     // undefined = unchanged, a data URL = new photo, null = remove.
@@ -3915,20 +3916,14 @@ if (profileApp) {
                         'data-act="location-label-save">' +
                         (label ? 'Update' : 'Add location') + '</button>' +
                 '</div>' +
-                '<p class="note">This is text you choose, like a seller ' +
-                'location on OLX. It appears on your profile and on ' +
-                'your item cards so people know where you are from. ' +
-                'Use your area or city, not your exact address. ' +
-                'Clear it and save to remove it.</p>' +
+                '<p class="note">Shown on your profile and items. ' +
+                'Area or city only \u2014 clear and save to remove.</p>' +
                 '<p class="note">' + (on
-                    ? 'Distance sharing is on: your approximate area ' +
-                      '(rounded to about 1 km) lets members see roughly ' +
-                      'how far your items are, and lets you sort by ' +
-                      'Nearest. Your exact location is never stored.'
-                    : 'Optional: share your approximate area (rounded ' +
-                      'to about 1 km, never your exact location) so ' +
-                      'members can see roughly how far your items are, ' +
-                      'and you can sort by Nearest.') +
+                    ? 'Distance on: members see roughly how far your ' +
+                      'items are (~1 km accuracy, never exact).'
+                    : 'Optional: share your approximate area ' +
+                      '(~1 km, never exact) for distance and ' +
+                      'Nearest sort.') +
                 '</p>' +
                 '<div class="form-actions">' +
                     (on
@@ -3945,46 +3940,59 @@ if (profileApp) {
     }
 
 
-    // Set/change password, own profile only. Google-created
-    // accounts start with no usable password; this is how they add
-    // manual email/password sign-in. Accounts that registered with
-    // a password keep it when Google is linked, so for them this
+    // Account settings, own profile only: a collapsed row at the
+    // very bottom, closed by default, so the profile reads as a
+    // public profile, not account admin. Expanding reveals the
+    // set/change password form. Google-created accounts start
+    // with no usable password; this is how they add manual
+    // email/password sign-in. Accounts that registered with a
+    // password keep it when Google is linked, so for them this
     // is just a change-password form.
-    function passwordCardHtml(p) {
+    function accountSettingsHtml(p) {
         if (!p.is_me) { return ""; }
+        const open = accountOpen ||
+            window.location.hash === "#account-settings";
         return (
-            '<section class="location-card">' +
-                '<h2 class="section-title">Password sign-in</h2>' +
-                '<p class="note">' + (!p.has_password
-                    ? 'Your account uses Google sign-in, so email and ' +
-                      'password sign-in does not work yet. Set a ' +
-                      'password here and you can use either way.'
-                    : p.uses_google
-                        ? 'You can sign in with Google or with your ' +
-                          'email and password. Change your password ' +
-                          'here any time.'
-                        : 'Change your password for email and ' +
-                          'password sign-in.') +
-                '</p>' +
-                '<form id="passwordForm" novalidate>' +
-                    '<label for="newPassword">New password</label>' +
-                    '<input id="newPassword" type="password" ' +
-                        'maxlength="128" autocomplete="new-password" ' +
-                        'placeholder="At least 8 characters">' +
-                    '<label for="confirmNewPassword">Confirm password</label>' +
-                    '<input id="confirmNewPassword" type="password" ' +
-                        'maxlength="128" autocomplete="new-password" ' +
-                        'placeholder="Type it again">' +
-                    '<p class="form-message" id="passwordFormMessage" ' +
-                        'aria-live="polite"></p>' +
-                    '<div class="form-actions">' +
-                        '<button type="submit" class="mini-btn primary">' +
-                            (p.has_password ? 'Change password'
-                                            : 'Set password') +
-                            '</button>' +
-                    '</div>' +
-                '</form>' +
-            '</section>'
+            '<details class="account-settings" id="accountSettings"' +
+                (open ? ' open' : '') + '>' +
+                '<summary><span>Account settings</span>' +
+                    '<i data-lucide="chevron-down"></i></summary>' +
+                '<div class="account-settings-body">' +
+                    '<h3>Password sign-in</h3>' +
+                    '<p class="note">' + (!p.has_password
+                        ? 'Your account uses Google sign-in. Set a ' +
+                          'password to also sign in with email.'
+                        : p.uses_google
+                            ? 'You can sign in with Google or with ' +
+                              'your email and password.'
+                            : 'Change your password for email ' +
+                              'sign-in.') +
+                    '</p>' +
+                    '<form id="passwordForm" novalidate>' +
+                        '<label for="newPassword">New password</label>' +
+                        '<input id="newPassword" type="password" ' +
+                            'maxlength="128" ' +
+                            'autocomplete="new-password" ' +
+                            'placeholder="At least 8 characters">' +
+                        '<label for="confirmNewPassword">' +
+                            'Confirm password</label>' +
+                        '<input id="confirmNewPassword" ' +
+                            'type="password" maxlength="128" ' +
+                            'autocomplete="new-password" ' +
+                            'placeholder="Type it again">' +
+                        '<p class="form-message" ' +
+                            'id="passwordFormMessage" ' +
+                            'aria-live="polite"></p>' +
+                        '<div class="form-actions">' +
+                            '<button type="submit" ' +
+                                'class="mini-btn primary">' +
+                                (p.has_password ? 'Change password'
+                                                : 'Set password') +
+                                '</button>' +
+                        '</div>' +
+                    '</form>' +
+                '</div>' +
+            '</details>'
         );
     }
 
@@ -4062,15 +4070,15 @@ if (profileApp) {
 
             locationCardHtml(p) +
 
-            passwordCardHtml(p) +
-
             '<h2 class="section-title">' + (p.is_me ? 'Your public items' : 'Shared by ' + escapeHtml(firstName)) + '</h2>' +
 
             (posts.length
                 ? '<section class="feed" aria-label="Public items">' + posts.map(postCard).join("") + '</section>'
                 : '<p class="empty-state">' + (p.is_me
                     ? 'You have not shared anything publicly yet. Post an item from the Home page.'
-                    : 'Nothing shared publicly yet.') + '</p>');
+                    : 'Nothing shared publicly yet.') + '</p>') +
+
+            accountSettingsHtml(p);
 
         // character counter for the bio box
         const bioBox = document.getElementById("pBio");
@@ -4082,6 +4090,11 @@ if (profileApp) {
         }
 
         renderIcons();
+
+        if (window.location.hash === "#account-settings") {
+            const box = document.getElementById("accountSettings");
+            if (box) { box.scrollIntoView({ block: "start" }); }
+        }
     }
 
     // Re-draw the page (e.g. after choosing a photo) without losing
@@ -4338,6 +4351,7 @@ if (profileApp) {
                 })
             });
             form.reset();
+            if (profile) { profile.has_password = true; }
             showMessage(message,
                 (saved && saved.detail) ||
                 "Password set. You can now sign in with your " +
@@ -4349,6 +4363,14 @@ if (profileApp) {
             restore();
         }
     }
+
+    // Remember whether Account settings is expanded, so a
+    // re-render (photo change, save) does not snap it shut.
+    profileApp.addEventListener("toggle", function (event) {
+        if (event.target.id === "accountSettings") {
+            accountOpen = event.target.open;
+        }
+    }, true);
 
     profileApp.addEventListener("submit", function (event) {
         event.preventDefault();

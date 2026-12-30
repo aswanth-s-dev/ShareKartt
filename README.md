@@ -260,7 +260,8 @@ and the Google profile picture as its avatar. Manual login on
 such an account says so ("This account uses Google sign-in…")
 instead of a generic "invalid password", and the owner can add
 email/password sign-in any time: sign in with Google, then set a
-password in Profile → Password sign-in (`POST /me/password`,
+password in Profile → Account settings (collapsed row at the
+bottom of your own profile; `POST /me/password`,
 session-authenticated, rate-limited). After that, either sign-in
 method works.
 
