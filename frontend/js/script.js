@@ -155,7 +155,14 @@ function predictedStatus(action, terms) {
         decline: "declined",
         cancel: "cancelled",
         handover: terms === "giveaway" ? "completed" : "active",
-        "return": "returned"
+        "return": "returned",
+        mark_returned: "return_pending",
+        confirm_return: "returned",
+        // Extension actions keep the loan active.
+        request_extension: "active",
+        approve_extension: "active",
+        decline_extension: "active",
+        cancel_extension: "active"
     }[action];
 }
 
@@ -166,6 +173,9 @@ function confirmAction(action, terms) {
         decline: "Decline this request? The other person will see it as declined, and the item stays available for others.",
         cancel: "Cancel your request? The owner will see it as cancelled. You can request again later if the item is still available.",
         "return": "Mark this item as returned? Tracking will close and the item becomes available again.",
+        mark_returned: "Mark this item as returned? The owner will be asked to confirm they received it.",
+        confirm_return: "Confirm you received this item back? Tracking will close and the item becomes available again.",
+        decline_extension: "Decline this extension request? The current due date stays.",
         handover: terms === "giveaway"
             ? "Mark this item as given away? This completes the giveaway and cannot be undone here."
             : "Mark this item as handed over? The due-date countdown starts now."
@@ -913,12 +923,12 @@ function guidelinesFor(post) {
     ];
     if (post.terms === "rent") {
         rules.push({ icon: "wallet", text: "Agree the total rent and how you will pay before pickup." });
-        rules.push({ icon: "calendar-clock", text: "Return it by the due date in Tracking, or message the owner to extend." });
+        rules.push({ icon: "calendar-clock", text: "Return it by the due date in Tracking, or request an extension there." });
     } else if (post.terms === "giveaway") {
         rules.push({ icon: "clock", text: "Collect it promptly once the owner approves, or let them know if you cannot." });
         rules.push({ icon: "heart-handshake", text: "It is yours to keep and use, not to resell." });
     } else {
-        rules.push({ icon: "calendar-clock", text: "Return it by the due date in Tracking, or message the owner to extend." });
+        rules.push({ icon: "calendar-clock", text: "Return it by the due date in Tracking, or request an extension there." });
     }
     return rules;
 }
@@ -949,6 +959,7 @@ function stepperSteps(terms, status, isOverdue) {
         pending: 1,     // requested; waiting on the owner
         approved: 2,    // waiting for handover / pickup
         active: 3,      // with the borrower; waiting for return
+        return_pending: 3,  // borrower marked returned; owner to confirm
         returned: 4,
         completed: 3
     }[status];
@@ -1093,9 +1104,19 @@ function openItemDetail(post, trigger, focusRequest) {
     } else if (!available) {
         actionHtml = '<p class="note">This item is not available right now.</p>';
     } else {
+        const daysHtml = post.terms === "giveaway" ? "" :
+            '<label for="itemRequestDays">I need it for (days)</label>' +
+            '<div class="request-days-row">' +
+                '<input type="number" id="itemRequestDays" min="1" max="90" ' +
+                    'value="7" inputmode="numeric">' +
+                (post.terms === "rent" && post.price != null
+                    ? '<span class="request-total" id="itemRequestTotal"></span>'
+                    : '<span class="note">Owner can adjust when approving</span>') +
+            '</div>';
         actionHtml =
             '<form class="item-request-form" id="itemRequestForm" novalidate>' +
                 '<h3 id="itemRequestHeading" tabindex="-1">' + escapeHtml(info.action) + '</h3>' +
+                daysHtml +
                 '<label for="itemRequestMessage">Message for the owner (optional)</label>' +
                 '<textarea id="itemRequestMessage" rows="3" maxlength="500" ' +
                     'placeholder="When you need it, when you can pick it up…"></textarea>' +
@@ -1168,7 +1189,7 @@ function openItemDetail(post, trigger, focusRequest) {
                     expectedLabel: post.terms === "giveaway" ? "Return" : "Due date",
                     expectedValue: post.terms === "giveaway"
                         ? "No return needed"
-                        : "Set when the owner approves"
+                        : "You propose days, owner confirms"
                 }) +
                 '<section class="guidelines" aria-labelledby="guidelinesHeading">' +
                     '<h3 id="guidelinesHeading"><i data-lucide="scroll-text"></i>' +
@@ -1215,6 +1236,17 @@ function openItemDetail(post, trigger, focusRequest) {
         const submit = form.querySelector("#itemRequestSubmit");
         const messageBox = form.querySelector("#itemRequestMessage");
         attachCounter(messageBox);
+        const daysBox = form.querySelector("#itemRequestDays");
+        const totalBox = form.querySelector("#itemRequestTotal");
+        function refreshTotal() {
+            if (!totalBox || !daysBox) { return; }
+            const days = Number(daysBox.value);
+            totalBox.textContent = Number.isInteger(days) && days >= 1 && days <= 90
+                ? "Total ₹" + (Number(post.price) * days).toLocaleString("en-IN") +
+                  " for " + days + (days === 1 ? " day" : " days")
+                : "Enter 1-90 days";
+        }
+        if (daysBox) { daysBox.addEventListener("input", refreshTotal); refreshTotal(); }
 
         let sending = false;
         // The guidelines checkbox is the gate: no tick, no request.
@@ -1226,13 +1258,26 @@ function openItemDetail(post, trigger, focusRequest) {
         form.addEventListener("submit", async function (event) {
             event.preventDefault();
             if (!agree.checked || sending) { return; }
+            let requestedDays = null;
+            if (daysBox) {
+                requestedDays = Number(daysBox.value);
+                if (!Number.isInteger(requestedDays) ||
+                    requestedDays < 1 || requestedDays > 90) {
+                    toast("Days must be between 1 and 90.", "error");
+                    daysBox.focus(); daysBox.select();
+                    return;
+                }
+            }
             sending = true;
             agree.disabled = true;
             const restore = setBusy(submit, "Sending…");
             try {
                 const created = await api("/posts/" + post.id + "/requests", {
                     method: "POST",
-                    body: JSON.stringify({ message: messageBox.value.trim() || null })
+                    body: JSON.stringify({
+                        message: messageBox.value.trim() || null,
+                        requested_duration_days: requestedDays
+                    })
                 });
                 if (!created) { sending = false; agree.disabled = false; restore(); return; }
                 post.i_requested = true;
@@ -3270,6 +3315,7 @@ if (chatApp) {
         pending: "Pending approval",
         approved: "Approved",
         active: "Handed over",
+        return_pending: "Return pending",
         returned: "Returned",
         completed: "Completed",
         declined: "Declined",
@@ -3283,6 +3329,8 @@ if (chatApp) {
         decline: "Request declined.",
         handover: "Marked as handed over.",
         return: "Marked as returned.",
+        mark_returned: "Marked as returned. Waiting for the owner to confirm.",
+        confirm_return: "Return confirmed.",
         cancel: "Request cancelled."
     };
 
@@ -3520,6 +3568,12 @@ if (chatApp) {
             if (c.owner && c.status === "active" && c.terms !== "giveaway") {
                 actions = actionButton("return", "Mark as returned", true, pendingActions.has(c.key));
             }
+            if (c.owner && c.status === "return_pending") {
+                actions = actionButton("confirm_return", "Confirm return", true, pendingActions.has(c.key));
+            }
+            if (!c.owner && c.status === "active" && c.terms !== "giveaway") {
+                actions = actionButton("mark_returned", "Mark returned", true, pendingActions.has(c.key));
+            }
             if (!c.owner && (c.status === "pending" || c.status === "approved")) {
                 actions = actionButton("cancel", "Cancel request", false, pendingActions.has(c.key));
             }
@@ -3537,6 +3591,9 @@ if (chatApp) {
             } else if (c.status === "active" && c.terms !== "giveaway") {
                 nextStep = c.owner ? "With the borrower now. Mark returned when you get it back."
                                    : "You have this item. Return it by the due date in Tracking.";
+            } else if (c.status === "return_pending") {
+                nextStep = c.owner ? "Borrower marked it returned. Confirm when you have it."
+                                   : "Waiting for the owner to confirm the return.";
             }
         }
 
@@ -4515,6 +4572,7 @@ if (trackingApp) {
         pending: "Pending approval",
         approved: "Approved",
         active: "Handed over",
+        return_pending: "Return pending confirmation",
         returned: "Returned",
         completed: "Completed",
         declined: "Declined",
@@ -4528,6 +4586,12 @@ if (trackingApp) {
         decline: "Request declined.",
         handover: "Marked as handed over.",
         return: "Marked as returned.",
+        mark_returned: "Marked as returned. Waiting for the owner to confirm.",
+        confirm_return: "Return confirmed. Item is available again.",
+        request_extension: "Extension requested. Waiting for the owner.",
+        approve_extension: "Extension approved. Due date updated.",
+        decline_extension: "Extension declined.",
+        cancel_extension: "Extension request cancelled.",
         cancel: "Request cancelled."
     };
 
@@ -4587,7 +4651,11 @@ if (trackingApp) {
             expectedValue = r.returned_at ? formatDate(r.returned_at) : "Done";
         } else if (r.due_at) {
             expectedValue = formatDate(r.due_at) +
-                (r.status === "active" ? " · " + relativeDue(r) : "");
+                (r.status === "active" || r.status === "return_pending"
+                    ? " · " + relativeDue(r) : "");
+        } else if (r.requested_duration_days) {
+            expectedValue = r.requested_duration_days +
+                (r.requested_duration_days === 1 ? " day requested" : " days requested");
         } else {
             expectedValue = "Set at approval";
         }
@@ -4597,7 +4665,7 @@ if (trackingApp) {
             status: r.status,
             isOverdue: r.is_overdue,
             headLabel: "Status",
-            headValue: r.is_overdue ? "Overdue" : statusLabel(r),
+            headValue: r.is_overdue && r.status === "active" ? "Overdue" : statusLabel(r),
             expectedLabel: expectedLabel,
             expectedValue: expectedValue,
             dates: {
@@ -4618,8 +4686,10 @@ if (trackingApp) {
 
         if (r.i_am_owner && r.status === "pending") {
             if (r.terms === "lend" || r.terms === "rent") {
+                // Pre-filled with the borrower's proposal; owner may counter.
                 html += '<label class="track-days">Days ' +
-                    '<input type="number" min="1" max="90" value="7" inputmode="numeric" ' +
+                    '<input type="number" min="1" max="90" value="' +
+                    (r.requested_duration_days || 7) + '" inputmode="numeric" ' +
                     'data-days-for="' + r.id + '" aria-label="Borrow period in days">' +
                     '</label>';
             }
@@ -4630,8 +4700,29 @@ if (trackingApp) {
             html += '<button type="button" class="mini-btn primary" data-act="handover" data-id="' + r.id + '">' +
                 (r.terms === "giveaway" ? "Mark as given" : "Mark as handed over") + '</button>';
         }
-        if (r.i_am_owner && r.status === "active" && r.terms !== "giveaway") {
-            html += '<button type="button" class="mini-btn primary" data-act="return" data-id="' + r.id + '">Mark as returned</button>';
+        if (r.status === "active" && r.terms !== "giveaway") {
+            if (r.pending_extension_days) {
+                if (r.i_am_owner) {
+                    html += '<button type="button" class="mini-btn primary" data-act="approve_extension" data-id="' + r.id + '">Approve +' + r.pending_extension_days + 'd</button>' +
+                        '<button type="button" class="mini-btn" data-act="decline_extension" data-id="' + r.id + '">Decline extension</button>';
+                } else {
+                    html += '<button type="button" class="mini-btn" data-act="cancel_extension" data-id="' + r.id + '">Cancel extension</button>';
+                }
+            } else if (!r.i_am_owner) {
+                html += '<label class="track-days">+Days ' +
+                    '<input type="number" min="1" max="90" value="3" inputmode="numeric" ' +
+                    'data-ext-for="' + r.id + '" aria-label="Extension days">' +
+                    '</label>' +
+                    '<button type="button" class="mini-btn" data-act="request_extension" data-id="' + r.id + '">Request extension</button>';
+            }
+            if (r.i_am_owner) {
+                html += '<button type="button" class="mini-btn primary" data-act="return" data-id="' + r.id + '">Mark as returned</button>';
+            } else {
+                html += '<button type="button" class="mini-btn primary" data-act="mark_returned" data-id="' + r.id + '">Mark returned</button>';
+            }
+        }
+        if (r.i_am_owner && r.status === "return_pending") {
+            html += '<button type="button" class="mini-btn primary" data-act="confirm_return" data-id="' + r.id + '">Confirm return</button>';
         }
         if (!r.i_am_owner && (r.status === "pending" || r.status === "approved")) {
             html += '<button type="button" class="mini-btn" data-act="cancel" data-id="' + r.id + '">Cancel request</button>';
@@ -4639,8 +4730,6 @@ if (trackingApp) {
 
         html += '<a class="mini-btn" href="messages.html#r' + r.id + '">Chat</a>';
         if (pendingIds.has(r.id)) {
-            // An optimistic action is still being confirmed; its
-            // buttons stay disabled so it cannot be double-fired.
             html = html.replace(/<button /g, '<button disabled aria-busy="true" ');
         }
         return '<div class="track-actions">' + html + '</div>';
@@ -4649,7 +4738,7 @@ if (trackingApp) {
     // "Due today", "Due in 3 days", "2 days overdue" - calendar days,
     // so it matches how people actually think about return dates.
     function relativeDue(r) {
-        if (!r.due_at || r.status !== "active") { return ""; }
+        if (!r.due_at || (r.status !== "active" && r.status !== "return_pending")) { return ""; }
         let text = String(r.due_at);
         if (!/[zZ]|[+-]\d\d:?\d\d$/.test(text)) { text += "Z"; }
         const due = new Date(text);
@@ -4676,13 +4765,25 @@ if (trackingApp) {
             return r.i_am_owner ? "Next: arrange the handover, then mark it handed over."
                                 : "Approved. Arrange pickup with the owner.";
         }
+        if (r.status === "return_pending") {
+            return r.i_am_owner
+                ? "Borrower marked it returned. Confirm when you have it back."
+                : "You marked it returned. Waiting for the owner to confirm.";
+        }
         if (r.status === "active" && r.terms !== "giveaway") {
+            if (r.pending_extension_days) {
+                return r.i_am_owner
+                    ? "Extension requested: +" + r.pending_extension_days +
+                      " days. Approve or decline."
+                    : "Extension of +" + r.pending_extension_days +
+                      " days requested. Waiting for the owner.";
+            }
             if (r.is_overdue) {
                 return r.i_am_owner ? "Overdue. Follow up with the borrower in chat."
                                     : "Overdue. Please return it or message the owner.";
             }
             return r.i_am_owner ? "With the borrower now. Mark returned when you get it back."
-                                : "You have this item. Return it by the due date.";
+                                : "You have this item. Return it by the due date, or request an extension.";
         }
         return "";
     }
@@ -4693,8 +4794,27 @@ if (trackingApp) {
             : "Owner: " + r.other_name;
 
         let facts = "";
+        if (r.status === "pending" && r.requested_duration_days) {
+            facts += '<span>Requested <strong>' + r.requested_duration_days +
+                (r.requested_duration_days === 1 ? " day" : " days") + '</strong></span>';
+        }
         if (r.duration_days) {
-            facts += '<span>Period <strong>' + r.duration_days + (r.duration_days === 1 ? " day" : " days") + '</strong></span>';
+            facts += '<span>Agreed <strong>' + r.duration_days + (r.duration_days === 1 ? " day" : " days") + '</strong></span>';
+            if (r.requested_duration_days &&
+                r.requested_duration_days !== r.duration_days &&
+                (r.status === "approved" || r.status === "active" ||
+                 r.status === "return_pending")) {
+                facts += '<span class="track-note">owner adjusted from ' +
+                    r.requested_duration_days + 'd</span>';
+            }
+        }
+        if ((r.status === "active" || r.status === "return_pending") && r.due_at) {
+            facts += '<span class="' + (r.is_overdue ? "track-overdue" : "") +
+                '">' + escapeHtml(relativeDue(r)) + '</span>';
+        }
+        if (r.pending_extension_days) {
+            facts += '<span class="track-note">Extension +' +
+                r.pending_extension_days + 'd pending</span>';
         }
         if (r.total_price !== null && r.total_price !== undefined) {
             facts += '<span>Total <strong>' + escapeHtml(money(r.total_price)) + '</strong></span>';
@@ -4774,6 +4894,16 @@ if (trackingApp) {
         if (!confirmAction(action, request && request.terms)) { return; }
         const body = { action: action };
 
+        if (action === "request_extension") {
+            const extInput = listEl.querySelector('[data-ext-for="' + id + '"]');
+            const extDays = extInput ? Number(extInput.value) : NaN;
+            if (!Number.isInteger(extDays) || extDays < 1 || extDays > 90) {
+                notify("Extension must be between 1 and 90 days.", "error");
+                if (extInput) { extInput.focus(); extInput.select(); }
+                return;
+            }
+            body.extension_days = extDays;
+        }
         if (action === "approve") {
             const daysInput = listEl.querySelector('[data-days-for="' + id + '"]');
             if (daysInput) {
@@ -4798,9 +4928,22 @@ if (trackingApp) {
             const updated = await optimisticUpdate(
                 function () {
                     pendingIds.add(id);
-                    request.status = predictedStatus(action, request.terms);
+                    request.status = predictedStatus(action, request.terms) || request.status;
                     if (action === "approve" && body.duration_days) {
                         request.duration_days = body.duration_days;
+                    }
+                    if (action === "request_extension") {
+                        request.pending_extension_days = body.extension_days;
+                    }
+                    if (action === "approve_extension" && request.pending_extension_days) {
+                        request.duration_days = (request.duration_days || 0) +
+                            request.pending_extension_days;
+                        request.pending_extension_days = null;
+                    }
+                    if (action === "decline_extension" ||
+                        action === "cancel_extension" ||
+                        action === "mark_returned" || action === "return") {
+                        request.pending_extension_days = null;
                     }
                     render();
                 },

@@ -724,6 +724,21 @@ body.modal-open { overflow: hidden; }
     box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.12);
 }
 .item-request-form .char-count { text-align: right; margin-top: 4px; }
+.request-days-row {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+.request-days-row input {
+    width: 84px; min-height: 44px; padding: 0 10px;
+    font: inherit; font-size: 15px; color: var(--text);
+    background: #ffffff; border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+.request-days-row input:focus {
+    outline: none; border-color: var(--primary);
+    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.12);
+}
+.request-total { font-weight: 700; font-size: 15px; }
 
 .agree-row {
     display: flex !important;

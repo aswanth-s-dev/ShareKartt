@@ -90,7 +90,10 @@ class BorrowRequest(Base):
     due_at = Column(DateTime(timezone=True))          # lend/rent: return by this time
     returned_at = Column(DateTime(timezone=True))     # lend/rent: item came back
     completed_at = Column(DateTime(timezone=True))    # giveaway: handover finished it
+    requested_duration_days = Column(Integer)         # lend/rent period the borrower proposed
     duration_days = Column(Integer)                   # lend/rent period agreed at approval
+    pending_extension_days = Column(Integer)          # extension awaiting owner decision
+    extension_requested_at = Column(DateTime(timezone=True))
     total_price = Column(Numeric(12, 2))              # rent only: price x days, frozen at approval
     # (12 digits, not 10: max price 99,999,999.99 x 90 days needs them,
     # and Numeric(10,2) overflowed on Postgres at approval time)

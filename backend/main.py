@@ -47,6 +47,9 @@ _ADDED_COLUMNS = {
         "returned_at": "TIMESTAMPTZ",
         "completed_at": "TIMESTAMPTZ",
         "duration_days": "INTEGER",
+        "requested_duration_days": "INTEGER",
+        "pending_extension_days": "INTEGER",
+        "extension_requested_at": "TIMESTAMPTZ",
         "total_price": "NUMERIC(12, 2)",
     },
     "posts": {
@@ -1185,7 +1188,7 @@ def post_to_dict(p, viewer=None, db=None, facts=None):
                 data["i_requested"] = db.query(models.BorrowRequest).filter(
                     models.BorrowRequest.post_id == p.id,
                     models.BorrowRequest.requester_id == viewer.id,
-                    models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+                    models.BorrowRequest.status.in_(["pending", "approved", "active", "return_pending"]),
                 ).first() is not None
     return data
 
@@ -1227,7 +1230,7 @@ def posts_to_dict(posts, viewer, db, distances=None):
             row[0] for row in db.query(models.BorrowRequest.post_id).filter(
                 models.BorrowRequest.post_id.in_(offer_ids),
                 models.BorrowRequest.requester_id == viewer.id,
-                models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+                models.BorrowRequest.status.in_(["pending", "approved", "active", "return_pending"]),
             ).all()
         }
 
@@ -1739,12 +1742,24 @@ TRANSITIONS = {
     "decline":  ("owner",     ("pending",),            "declined"),
     "cancel":   ("requester", ("pending", "approved"), "cancelled"),
     "handover": ("owner",     ("approved",),           "active"),
+    # Two-step return: borrower marks it returned, owner confirms.
+    # The owner also keeps the one-step "return" for items handed
+    # back offline before the borrower could mark anything.
+    "mark_returned":  ("requester", ("active",),         "return_pending"),
+    "confirm_return": ("owner",     ("return_pending",), "returned"),
     "return":   ("owner",     ("active",),             "returned"),
+    # Extensions keep the loan "active"; only the pending fields move.
+    "request_extension": ("requester", ("active",), "active"),
+    "approve_extension": ("owner",     ("active",), "active"),
+    "decline_extension": ("owner",     ("active",), "active"),
+    "cancel_extension":  ("requester", ("active",), "active"),
 }
 
-# Borrow period used when the owner approves without choosing one
-# (for example from the messages page, which has no duration input).
+# Borrow period used when neither side chose one (old requests made
+# before borrowers proposed a duration, approved from Messages).
 DEFAULT_DURATION_DAYS = 7
+# A loan may be extended repeatedly, but not forever.
+MAX_TOTAL_DURATION_DAYS = 180
 
 
 def latest_messages(db, model, fk, ids, viewer_id):
@@ -1779,7 +1794,7 @@ def request_to_dict(r, viewer, other_avatar=None, last_message=None):
     if due_at is not None and due_at.tzinfo is None:
         due_at = due_at.replace(tzinfo=timezone.utc)
     is_overdue = (
-        r.status == "active"
+        r.status in ("active", "return_pending")
         and due_at is not None
         and due_at < datetime.now(timezone.utc)
     )
@@ -1801,7 +1816,10 @@ def request_to_dict(r, viewer, other_avatar=None, last_message=None):
         "due_at": r.due_at,
         "returned_at": r.returned_at,
         "completed_at": r.completed_at,
+        "requested_duration_days": r.requested_duration_days,
         "duration_days": r.duration_days,
+        "pending_extension_days": r.pending_extension_days,
+        "extension_requested_at": r.extension_requested_at,
         "total_price": float(r.total_price) if r.total_price is not None else None,
         "is_overdue": is_overdue,
         "last_message": last_message[0] if last_message else None,
@@ -1814,7 +1832,7 @@ def update_post_status(req, post, previous_status=None):
     # keep the item's own status in step with its request
     if req.status == "approved":
         post.status = "reserved"
-    elif req.status == "active":
+    elif req.status in ("active", "return_pending"):
         post.status = "given" if post.terms == "giveaway" else "lent"
     elif req.status == "completed":
         # Giveaway handed over: the item is gone for good
@@ -1849,12 +1867,18 @@ def request_item(post_id: IdParam,
     already = db.query(models.BorrowRequest).filter(
         models.BorrowRequest.post_id == post.id,
         models.BorrowRequest.requester_id == current_user.id,
-        models.BorrowRequest.status.in_(["pending", "approved", "active"]),
+        models.BorrowRequest.status.in_(["pending", "approved", "active", "return_pending"]),
     ).first()
     if already:
         raise HTTPException(status_code=409, detail="You already have an open request for this item")
 
-    req = models.BorrowRequest(post_id=post.id, requester_id=current_user.id, message=data.message)
+    req = models.BorrowRequest(
+        post_id=post.id, requester_id=current_user.id, message=data.message,
+        # Giveaways have no period; ignore any days sent for them.
+        requested_duration_days=(
+            data.requested_duration_days
+            if post.terms in ("lend", "rent") else None),
+    )
     db.add(req)
     db.commit()
     db.refresh(req)
@@ -1932,8 +1956,28 @@ def act_on_request(request_id: IdParam,
         raise HTTPException(status_code=409, detail=f"Cannot {data.action} a request that is {req.status}")
     if data.action == "approve" and post.status != "open":
         raise HTTPException(status_code=409, detail="This item is no longer available")
-    if data.action == "return" and post.terms == "giveaway":
+    if data.action in ("return", "mark_returned", "confirm_return",
+                       "request_extension", "approve_extension",
+                       "decline_extension", "cancel_extension") \
+            and post.terms == "giveaway":
         raise HTTPException(status_code=409, detail="Giveaways are not returned")
+    if data.action == "request_extension":
+        if not data.extension_days:
+            raise HTTPException(status_code=422,
+                                detail="extension_days is required")
+        if req.pending_extension_days:
+            raise HTTPException(
+                status_code=409,
+                detail="An extension request is already pending")
+        if (req.duration_days or DEFAULT_DURATION_DAYS) \
+                + data.extension_days > MAX_TOTAL_DURATION_DAYS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A loan cannot exceed {MAX_TOTAL_DURATION_DAYS} days in total")
+    if data.action in ("approve_extension", "decline_extension",
+                       "cancel_extension") and not req.pending_extension_days:
+        raise HTTPException(status_code=409,
+                            detail="No extension request is pending")
 
     # Stamp the tracking fields for this stage. "now" is timezone-aware
     # UTC; the frontend formats it in the viewer's local time.
@@ -1944,7 +1988,11 @@ def act_on_request(request_id: IdParam,
         if post.terms in ("lend", "rent"):
             # Agree the borrow period now; the due date itself is only
             # set at handover, when the clock actually starts.
-            req.duration_days = data.duration_days or DEFAULT_DURATION_DAYS
+            # Borrower proposed, owner may counter: explicit owner
+            # value wins, then the proposal, then the default.
+            req.duration_days = (data.duration_days
+                                 or req.requested_duration_days
+                                 or DEFAULT_DURATION_DAYS)
             if post.terms == "rent" and post.price is not None:
                 # Snapshot the total (price per day x days) so editing
                 # the post later cannot change an agreed rental.
@@ -1966,8 +2014,42 @@ def act_on_request(request_id: IdParam,
                     req.total_price = post.price * req.duration_days
             req.due_at = now + timedelta(days=req.duration_days)
 
+    elif data.action == "request_extension":
+        req.pending_extension_days = data.extension_days
+        req.extension_requested_at = now
+
+    elif data.action == "approve_extension":
+        extra = req.pending_extension_days
+        if not req.duration_days:
+            req.duration_days = DEFAULT_DURATION_DAYS
+        req.duration_days += extra
+        base = req.due_at
+        if base is not None and base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        req.due_at = (base or now) + timedelta(days=extra)
+        if post.terms == "rent" and post.price is not None:
+            req.total_price = (req.total_price or 0) + post.price * extra
+        req.pending_extension_days = None
+        req.extension_requested_at = None
+
+    elif data.action in ("decline_extension", "cancel_extension"):
+        req.pending_extension_days = None
+        req.extension_requested_at = None
+
+    elif data.action == "mark_returned":
+        # Borrower says it is back; owner confirmation closes it.
+        # returned_at is the borrower-claimed time until then.
+        req.returned_at = now
+        req.pending_extension_days = None
+        req.extension_requested_at = None
+
+    elif data.action == "confirm_return":
+        pass  # returned_at already stamped by the borrower
+
     elif data.action == "return":
         req.returned_at = now
+        req.pending_extension_days = None
+        req.extension_requested_at = None
 
     previous_status = req.status
     req.status = new_status
@@ -2085,7 +2167,7 @@ def delete_post(post_id: IdParam,
     # Do not delete an item that is promised or currently with someone
     busy = db.query(models.BorrowRequest).filter(
         models.BorrowRequest.post_id == post.id,
-        models.BorrowRequest.status.in_(["approved", "active"]),
+        models.BorrowRequest.status.in_(["approved", "active", "return_pending"]),
     ).first()
     if busy:
         raise HTTPException(status_code=409,
@@ -2285,12 +2367,12 @@ def profile_to_dict(user, viewer, db):
     lent_count = (db.query(models.BorrowRequest)
                     .join(models.Post, models.Post.id == models.BorrowRequest.post_id)
                     .filter(models.Post.author_id == user.id,
-                            models.BorrowRequest.status.in_(["active", "returned", "completed"]))
+                            models.BorrowRequest.status.in_(["active", "return_pending", "returned", "completed"]))
                     .count())
 
     borrowed_count = db.query(models.BorrowRequest).filter(
         models.BorrowRequest.requester_id == user.id,
-        models.BorrowRequest.status.in_(["active", "returned", "completed"]),
+        models.BorrowRequest.status.in_(["active", "return_pending", "returned", "completed"]),
     ).count()
 
     is_me = user.id == viewer.id

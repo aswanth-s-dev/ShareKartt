@@ -328,12 +328,18 @@ Only the named person may perform each action; anything else is rejected
 (403 wrong person, 409 wrong stage).
 
 ```text
-                 approve (owner)        handover (owner)       return (owner)
-  pending  ───────────────────▶ approved ─────────────▶ active ─────────────▶ returned
-     │                             │                        (lend/rent)
-     │ decline (owner)             │ cancel (requester)
-     ▼                             ▼
-  declined                      cancelled
+                 approve (owner)        handover (owner)
+  pending  ───────────────────▶ approved ─────────────▶ active
+     │                             │                        │  ▲
+     │ decline (owner)             │ cancel (requester)     │  │ request/approve/
+     ▼                             ▼                        │  │ decline/cancel
+  declined                      cancelled                   │  │ extension
+                                                           ▼  │
+                              mark_returned (borrower)  return_pending
+                              active ──────────────────▶     │
+                                                           │ confirm_return (owner)
+                              return (owner, one-step)     ▼
+                              active ──────────────────▶ returned
 
   Giveaway: approved ──handover (owner)──▶ completed   (nothing to return)
 ```
@@ -341,13 +347,31 @@ Only the named person may perform each action; anything else is rejected
 Each stage stamps a timestamp used by the tracking page timeline:
 `approved_at`, `handed_over_at`, `due_at`, `returned_at`, `completed_at`.
 
-- **Approve** (lend/rent): the owner picks `duration_days` (1–90,
-  default 7). For rent, `total_price = price × duration_days` is frozen
-  at approval, so later post edits can't change an agreed rental.
+- **Request** (lend/rent): the borrower proposes
+  `requested_duration_days` (1–90) and sees the live rent total.
+  Giveaways have no period.
+- **Approve** (lend/rent): the owner may counter with `duration_days`;
+  without one, the borrower's proposal stands (default 7 for old
+  requests). For rent, `total_price = price × duration_days` is frozen
+  at approval. If the owner adjusted the days, Tracking shows both the
+  requested and agreed periods — there is no separate borrower
+  accept step (deliberate simplification; borrower can cancel before
+  handover).
 - **Handover** (lend/rent): `due_at = handed_over_at + duration_days`.
   Giveaways go straight to `completed`.
-- **Overdue** is derived, not stored: `is_overdue` is true when a request
-  is `active` and `due_at` is in the past.
+- **Extension**: on an active loan the borrower requests
+  `extension_days` (1–90, one pending at a time, total loan capped at
+  180 days); the owner approves (due date and rent total grow) or
+  declines; the borrower can cancel a pending request.
+- **Two-step return**: borrower `mark_returned` → `return_pending`
+  (item still `lent`), owner `confirm_return` → `returned` (item
+  `open` again). The owner also keeps one-step `return` from `active`
+  for items handed back offline.
+- **Overdue** is derived, not stored: `is_overdue` is true when a
+  request is `active`/`return_pending` and `due_at` is in the past.
+  Tracking cards show the due countdown and extension state; there is
+  no notifications backend, so due-soon/overdue surface in Tracking
+  (and Messages status), not push/email.
 - The post's own status follows along: `open → reserved` (approved) →
   `lent`/`given` (handed over) → `open` again (returned), and back to
   `open` if an approved request is cancelled.
@@ -365,7 +389,7 @@ token; cookie-authenticated mutations also need the
 | Health      | `GET /healthz`, `GET /db-check` |
 | Posts       | `POST /posts`, `GET /posts?terms=&q=`, `GET /posts/{id}/image`, `DELETE /posts/{id}` |
 | Communities | `POST/GET /communities`, `POST /communities/{id}/join`, `GET/PATCH /communities/{id}/requests`, `POST/GET /communities/{id}/posts`, `GET /communities/{id}/members` |
-| Requests    | `POST /posts/{id}/requests`, `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel", "duration_days": 7}` |
+| Requests    | `POST /posts/{id}/requests` (`requested_duration_days`), `GET /me/requests`, `PATCH /requests/{id}` with `{"action": "approve\|decline\|handover\|return\|cancel\|mark_returned\|confirm_return\|request_extension\|approve_extension\|decline_extension\|cancel_extension", "duration_days": 7, "extension_days": 3}` |
 | Help offers | `POST/GET /posts/{id}/offers`, `GET /me/offers` |
 | Chat        | `GET/POST /requests/{id}/messages`, `GET/POST /offers/{id}/messages` |
 | Profiles    | `GET /users/{id}`, `PATCH /me/profile`, `PUT /me/avatar`, `POST /me/password`, `GET /users/{id}/posts` |

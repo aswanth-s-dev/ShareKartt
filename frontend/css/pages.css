@@ -935,6 +935,10 @@ a.mini-btn {
 .track-facts strong {
     color: var(--text);
 }
+.track-facts .track-overdue {
+    margin-top: 0; padding: 2px 8px; font-size: 13px;
+}
+.track-facts .track-note { font-style: italic; }
 
 /* Timeline: Requested -> Approved -> Handed over -> Due -> Returned */
 .track-timeline {

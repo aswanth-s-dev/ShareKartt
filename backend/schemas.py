@@ -189,17 +189,30 @@ class RequestDecision(BaseModel):
 
 class BorrowRequestCreate(BaseModel):
     message: Optional[str] = Field(default=None, max_length=500)
+    # Borrower proposes the period (lend/rent); owner may counter at
+    # approval. Optional for older clients / giveaways.
+    requested_duration_days: Optional[int] = Field(default=None, ge=1, le=90)
+
+    @field_validator("requested_duration_days", mode="before")
+    @classmethod
+    def requested_duration_not_bool(cls, value):
+        return _reject_bool(value)
 
 class BorrowAction(BaseModel):
-    action: Literal["approve", "decline", "handover", "return", "cancel"]
-    # Only used by "approve" for lend/rent: how many days the item is
-    # borrowed for. Optional so older clients (the messages page) keep
-    # working; the server falls back to a default when it is missing.
+    action: Literal["approve", "decline", "handover", "return", "cancel",
+                    "request_extension", "approve_extension",
+                    "decline_extension", "cancel_extension",
+                    "mark_returned", "confirm_return"]
+    # Only used by "approve" for lend/rent: final agreed days (owner
+    # may counter the borrower's proposal). Optional: server falls
+    # back to the requested days, then a default.
     duration_days: Optional[int] = Field(default=None, ge=1, le=90)
+    # Only used by "request_extension": extra days asked for.
+    extension_days: Optional[int] = Field(default=None, ge=1, le=90)
 
-    @field_validator("duration_days", mode="before")
+    @field_validator("duration_days", "extension_days", mode="before")
     @classmethod
-    def duration_not_bool(cls, value):
+    def days_not_bool(cls, value):
         return _reject_bool(value)
 
 class BorrowRequestOut(BaseModel):
@@ -220,7 +233,10 @@ class BorrowRequestOut(BaseModel):
     due_at: Optional[datetime] = None
     returned_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    requested_duration_days: Optional[int] = None
     duration_days: Optional[int] = None
+    pending_extension_days: Optional[int] = None
+    extension_requested_at: Optional[datetime] = None
     total_price: Optional[float] = None
     is_overdue: bool = False   # computed: active and past its due date
     # Latest chat message, for the conversation list preview/sort
