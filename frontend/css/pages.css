@@ -1378,3 +1378,228 @@ a.mini-btn {
 @media (prefers-reduced-motion: reduce) {
     .account-settings summary svg { transition: none; }
 }
+
+/* ---------- Messages: profile links ---------- */
+
+/* Avatar/name open the profile; the rest of the row opens chat. */
+.conv { cursor: pointer; }
+.conv-profile {
+    flex-shrink: 0;
+    border-radius: 50%;
+    line-height: 0;
+    transition: transform 0.15s ease;
+}
+.conv-profile:hover { transform: scale(1.06); }
+.conv-profile:focus-visible,
+.conv-name:focus-visible,
+.thread-profile:focus-visible {
+    outline: 3px solid #94a3b8;
+    outline-offset: 2px;
+}
+.conv-name {
+    color: inherit;
+    text-decoration: none;
+    min-width: 0;
+}
+.conv-name:hover { text-decoration: underline; }
+
+.thread-profile {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    padding: 4px 10px 4px 4px;
+    margin: -4px 0;
+    border-radius: 14px;
+    color: inherit;
+    text-decoration: none;
+    transition: background 0.15s ease;
+}
+.thread-profile:hover { background: var(--background); }
+.thread-profile:hover strong { text-decoration: underline; }
+.thread-profile-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+.thread-profile-text .note {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ---------- Sort sheet sections ---------- */
+
+.sort-section-label {
+    margin: 14px 4px 4px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--secondary);
+}
+.sort-sheet-title + .sort-section-label { margin-top: 2px; }
+.sort-sheet {
+    max-height: min(86vh, 720px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+/* ---------- Community switch (My communities / Discover) ---------- */
+
+/* Segmented control with a sliding thumb. The thumb moves with
+   transform only; the options sit above it. */
+.community-switch {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+    padding: 4px;
+    background: #e8ecf2;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+}
+.community-switch-thumb {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    left: 4px;
+    width: calc(50% - 4px);
+    background: var(--primary);
+    border-radius: 999px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.community-switch[data-active="discover"] .community-switch-thumb {
+    transform: translateX(100%);
+}
+.community-switch-option {
+    position: relative;
+    z-index: 1;
+    justify-content: center;
+    width: auto;
+    min-height: 44px;
+    padding: 10px 6px;
+    gap: 6px;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: color 0.2s ease, transform 0.12s ease;
+}
+.community-switch-option:active { transform: scale(0.98); }
+.community-switch-option.active {
+    background: transparent;
+    color: #ffffff;
+}
+.community-switch-option svg {
+    width: 17px;
+    height: 17px;
+}
+.community-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.09);
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+}
+.community-count[hidden] { display: none; }
+.community-switch-option.active .community-count {
+    background: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
+}
+
+/* Content follows the thumb: a short rise/fade on tab switch. */
+@keyframes community-grid-enter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+.community-grid-enter {
+    animation: community-grid-enter 0.25s ease-out;
+}
+
+@media (max-width: 900px) {
+    /* Undo the scrolling chip-row treatment: the switch is one
+       full-width segmented control above the list. */
+    .filters.community-switch {
+        margin: 0;
+        padding: 4px;
+        overflow: visible;
+        -webkit-mask-image: none;
+        mask-image: none;
+    }
+}
+
+@media (min-width: 901px) {
+    /* Sidebar is narrow: icons give way to labels + counts. */
+    .community-switch-option { font-size: 13px; }
+    .community-switch-option svg { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .community-switch-thumb,
+    .community-switch-option,
+    .conv-profile {
+        transition: none;
+    }
+    .community-grid-enter { animation: none; }
+}
+
+@media (max-width: 380px) {
+    /* Keep label + count inside the thumb at small widths. */
+    .community-switch-option {
+        gap: 4px;
+        padding: 10px 4px;
+        font-size: 13px;
+    }
+    .community-switch-option svg {
+        width: 15px;
+        height: 15px;
+    }
+    .community-count {
+        min-width: 20px;
+        height: 20px;
+        padding: 0 5px;
+        font-size: 11px;
+    }
+}
+
+@media (min-width: 901px) {
+    /* Sidebar segment is ~116px: label + count must fit inside. */
+    .community-switch-option {
+        gap: 4px;
+        padding: 10px 2px;
+        font-size: 12px;
+    }
+    .community-count {
+        min-width: 20px;
+        height: 20px;
+        padding: 0 5px;
+        font-size: 11px;
+    }
+    /* Dropdown scrolls inside the viewport instead of running
+       past the bottom edge. */
+    .sort-sheet {
+        max-height: calc(100dvh - 170px);
+    }
+}
+
+@media (min-width: 901px) {
+    /* Nine options: compact rows so the whole dropdown fits
+       under the sidebar Sort button without scrolling. */
+    .sort-option {
+        min-height: 46px;
+        padding: 6px 10px;
+    }
+    .sort-section-label { margin-top: 10px; }
+    .sort-sheet { max-height: calc(100dvh - 24px); }
+}

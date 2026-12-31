@@ -2013,10 +2013,12 @@ if (feed) {
 
     // Sort, Flipkart/Amazon style: Sort is just another chip in
     // the All/Lend/Rent/Giveaway row -- same size and family,
-    // icon + "Sort" only, with a dot when a non-default sort is
-    // active (the tabs stay filters, never sort options).
-    // Tapping it opens a bottom sheet on phones, a dropdown on
-    // desktop, listing the sort orders as radio options.
+    // icon + "Sort" only, with a dot when a non-default sort or
+    // item type is active. Tapping it opens a bottom sheet on
+    // phones, a dropdown on desktop, with two sections: item
+    // type (All/Lend/Rent/Giveaway, synced with the chips) and
+    // sort order. The chips stay for one-tap filtering; the
+    // sheet is the one place that shows everything at once.
     const SORT_OPTIONS = [
         { key: "newest", label: "Newest", short: "Newest",
           icon: "clock", desc: "Recently shared first" },
@@ -2031,6 +2033,17 @@ if (feed) {
         { key: "price_desc", label: "Price: High to Low",
           short: "Price \u2193", icon: "arrow-down-wide-narrow",
           desc: "Priciest rentals first" }
+    ];
+
+    const TYPE_OPTIONS = [
+        { key: "all", label: "All items", icon: "layout-grid",
+          desc: "Lend, rent and giveaways together" },
+        { key: "lend", label: "Lend", icon: "repeat",
+          desc: "Borrow it, return it" },
+        { key: "rent", label: "Rent", icon: "tag",
+          desc: "Paid per day" },
+        { key: "giveaway", label: "Giveaway", icon: "gift",
+          desc: "Free to claim" }
     ];
 
     const filtersNav = document.querySelector(".filters");
@@ -2057,9 +2070,28 @@ if (feed) {
         "beforeend",
         '<div class="sort-backdrop" id="sortBackdrop" hidden></div>' +
         '<div class="sort-sheet" id="sortSheet" role="dialog" ' +
-            'aria-modal="true" aria-label="Sort items" hidden>' +
+            'aria-modal="true" aria-label="Sort and filter items" hidden>' +
             '<div class="sort-sheet-handle" aria-hidden="true"></div>' +
-            '<h2 class="sort-sheet-title">Sort by</h2>' +
+            '<h2 class="sort-sheet-title">Sort &amp; show</h2>' +
+            '<p class="sort-section-label">Item type</p>' +
+            '<div class="sort-options" role="radiogroup" ' +
+                'aria-label="Item type">' +
+            TYPE_OPTIONS.map(function (option) {
+                return '<button type="button" class="sort-option" ' +
+                    'role="radio" aria-checked="false" ' +
+                    'data-type-option="' + option.key + '">' +
+                    '<i data-lucide="' + option.icon + '"></i>' +
+                    '<span class="sort-option-text">' +
+                        '<span class="sort-option-label">' +
+                            option.label + '</span>' +
+                        '<span class="sort-option-desc">' +
+                            option.desc + '</span>' +
+                    '</span>' +
+                    '<i data-lucide="check" class="sort-check"></i>' +
+                '</button>';
+            }).join("") +
+            '</div>' +
+            '<p class="sort-section-label">Sort by</p>' +
             '<div class="sort-options" role="radiogroup" ' +
                 'aria-label="Sort order">' +
             SORT_OPTIONS.map(function (option) {
@@ -2361,21 +2393,48 @@ if (feed) {
     const sortBackdrop = document.getElementById("sortBackdrop");
     const sortOptionButtons = sortSheet.querySelectorAll(
         "[data-sort-option]");
+    const typeOptionButtons = sortSheet.querySelectorAll(
+        "[data-type-option]");
 
     function paintSort() {
         const active = SORT_OPTIONS.find(function (option) {
             return option.key === feedSort;
         }) || SORT_OPTIONS[0];
+        const activeTypeOption = TYPE_OPTIONS.find(function (option) {
+            return option.key === activeType;
+        }) || TYPE_OPTIONS[0];
+        // Dot = something non-default is shaping the feed, whether
+        // it was chosen in the sheet or via the chips.
+        const shaped = feedSort !== "newest" || activeType !== "all";
         const sortDot = document.getElementById("sortDot");
-        if (sortDot) { sortDot.hidden = feedSort === "newest"; }
-        sortButton.classList.toggle("sort-active", feedSort !== "newest");
+        if (sortDot) { sortDot.hidden = !shaped; }
+        sortButton.classList.toggle("sort-active", shaped);
         sortButton.setAttribute(
-            "aria-label", "Sort items, currently " + active.label);
+            "aria-label", "Sort and filter items, showing " +
+            activeTypeOption.label + ", sorted by " + active.label);
         sortOptionButtons.forEach(function (button) {
             const isActive = button.dataset.sortOption === feedSort;
             button.classList.toggle("active", isActive);
             button.setAttribute("aria-checked", String(isActive));
         });
+        typeOptionButtons.forEach(function (button) {
+            const isActive = button.dataset.typeOption === activeType;
+            button.classList.toggle("active", isActive);
+            button.setAttribute("aria-checked", String(isActive));
+        });
+    }
+
+    // One place that changes the item type, so the chips and the
+    // sheet can never disagree.
+    function chooseType(type) {
+        activeType = type;
+        filterButtons.forEach(function (button) {
+            const isActive = button.dataset.filter === type;
+            button.classList.toggle("active", isActive);
+            button.setAttribute("aria-pressed", String(isActive));
+        });
+        paintSort();
+        refreshFeed();   // terms filter runs on the server
     }
 
     function openSortSheet() {
@@ -2481,13 +2540,16 @@ if (feed) {
 
     filterButtons.forEach(function (button) {
         button.addEventListener("click", function () {
-            activeType = button.dataset.filter;
-            filterButtons.forEach(function (other) {
-                const isActive = other === button;
-                other.classList.toggle("active", isActive);
-                other.setAttribute("aria-pressed", String(isActive));
-            });
-            refreshFeed();   // terms filter runs on the server now
+            chooseType(button.dataset.filter);
+        });
+    });
+
+    typeOptionButtons.forEach(function (button) {
+        button.addEventListener("click", function () {
+            closeSortSheet();
+            if (button.dataset.typeOption !== activeType) {
+                chooseType(button.dataset.typeOption);
+            }
         });
     });
 
@@ -2636,13 +2698,39 @@ if (communityApp) {
         if (text) { toast(text, type); }
     }
 
+    const communitySwitch = document.querySelector(".community-switch");
+
     function setActiveTab(newTab) {
         tab = newTab;
+        // The sliding thumb follows via CSS transform only.
+        if (communitySwitch) {
+            communitySwitch.dataset.active = tab;
+        }
         tabButtons.forEach(function (button) {
             const isActive = button.dataset.ctab === tab;
             button.classList.toggle("active", isActive);
             button.setAttribute("aria-pressed", String(isActive));
         });
+    }
+
+    // Count badges on the switch. One light request per side
+    // (server-cached); a full page reads as "100+".
+    async function loadCommunityCounts() {
+        try {
+            const results = await Promise.all([
+                api("/communities?mine=true&limit=100"),
+                api("/communities?discover=true&limit=100")
+            ]);
+            [["mine", results[0]], ["discover", results[1]]]
+                .forEach(function (pair) {
+                    const badge = document.querySelector(
+                        '[data-count="' + pair[0] + '"]');
+                    if (!badge || !pair[1]) { return; }
+                    badge.textContent = pair[1].length >= 100
+                        ? "100+" : String(pair[1].length);
+                    badge.hidden = false;
+                });
+        } catch (error) { /* badges are decoration; list still works */ }
     }
 
     // The page shows one of three views at a time
@@ -2805,6 +2893,11 @@ if (communityApp) {
         }
 
         emptyState.hidden = items.length !== 0;
+        // Restart the entrance transition so switching tabs feels
+        // like the content follows the thumb.
+        grid.classList.remove("community-grid-enter");
+        void grid.offsetWidth;
+        grid.classList.add("community-grid-enter");
         resultCount.textContent = items.length +
             (items.length === 1 ? " community" : " communities") +
             (commHasMore ? " (more below)" : "");
@@ -3138,6 +3231,7 @@ if (communityApp) {
                 searchInput.value = "";
                 await loadCommunities();
                 await showDetail(id);
+                loadCommunityCounts();
                 notify("You joined the community.", "success");
             } else {
                 await loadCommunities();
@@ -3262,6 +3356,7 @@ if (communityApp) {
                 setActiveTab("mine");
                 await loadCommunities();
                 await showDetail(created.id);
+                loadCommunityCounts();
                 notify("Community created. You are its admin.", "success");
             }
         } catch (error) {
@@ -3425,6 +3520,8 @@ if (communityApp) {
 
     attachCounter(document.getElementById("cDescription"));
     grid.innerHTML = '<p class="note">Loading communities...</p>';
+    setActiveTab(tab);
+    loadCommunityCounts();
     refreshList();
 }
 
@@ -3470,6 +3567,7 @@ if (chatApp) {
     const threadEmpty = document.getElementById("threadEmpty");
     const threadBody = document.getElementById("threadBody");
     const threadAvatar = document.getElementById("threadAvatar");
+    const threadProfile = document.getElementById("threadProfile");
     const threadName = document.getElementById("threadName");
     const threadAbout = document.getElementById("threadAbout");
     const threadContext = document.getElementById("threadContext");
@@ -3554,7 +3652,8 @@ if (chatApp) {
         const borrow = (results[0] || []).map(function (r) {
             return {
                 key: "r" + r.id, kind: "borrow", id: r.id,
-                name: r.other_name, avatar: r.other_avatar, about: r.post_title,
+                name: r.other_name, avatar: r.other_avatar, otherId: r.other_id,
+                about: r.post_title,
                 status: r.status, owner: r.i_am_owner, terms: r.terms,
                 message: r.message, createdAt: r.created_at,
                 lastMessage: r.last_message, lastAt: r.last_message_at,
@@ -3565,7 +3664,8 @@ if (chatApp) {
         const offers = (results[1] || []).map(function (o) {
             return {
                 key: "o" + o.id, kind: "offer", id: o.id,
-                name: o.other_name, avatar: o.other_avatar, about: o.post_title,
+                name: o.other_name, avatar: o.other_avatar, otherId: o.other_id,
+                about: o.post_title,
                 status: "offer", owner: o.i_am_asker, terms: null,
                 message: o.message, createdAt: o.created_at,
                 lastMessage: o.last_message, lastAt: o.last_message_at,
@@ -3657,16 +3757,28 @@ if (chatApp) {
         });
 
         list.innerHTML = items.map(function (c) {
+            // Avatar and name open the person's profile (like
+            // WhatsApp/Instagram); tapping anywhere else on the
+            // row opens the chat.
+            const profileHref = 'profile.html#' + c.otherId;
+            const profileLabel = 'View ' + c.name + "'s profile";
             return (
-                '<button type="button" class="conv' + (c.key === activeKey ? ' active' : '') + '" data-key="' + escapeHtml(c.key) + '">' +
-                    avatarHtml(c.name, c.avatar) +
+                '<div class="conv' + (c.key === activeKey ? ' active' : '') +
+                    '" data-key="' + escapeHtml(c.key) + '" role="button" tabindex="0" ' +
+                    'aria-label="Open chat with ' + escapeHtml(c.name) + '">' +
+                    '<a class="conv-profile" href="' + profileHref + '" ' +
+                        'aria-label="' + escapeHtml(profileLabel) + '">' +
+                        avatarHtml(c.name, c.avatar) + '</a>' +
                     '<span class="conv-main">' +
-                        '<span class="conv-top"><strong>' + escapeHtml(c.name) + '</strong>' +
+                        '<span class="conv-top">' +
+                            '<a class="conv-name" href="' + profileHref + '" ' +
+                                'aria-label="' + escapeHtml(profileLabel) + '">' +
+                                '<strong>' + escapeHtml(c.name) + '</strong></a>' +
                             '<span>' + escapeHtml(statusLabel(c)) + '</span></span>' +
                         '<span class="conv-about">' + escapeHtml(c.about) + '</span>' +
                         '<span class="conv-last" style="display:block">' + escapeHtml(previewText(c)) + '</span>' +
                     '</span>' +
-                '</button>'
+                '</div>'
             );
         }).join("");
 
@@ -3788,6 +3900,11 @@ if (chatApp) {
         threadBody.hidden = false;
 
         setAvatarElement(threadAvatar, c.name, c.avatar);
+        if (threadProfile) {
+            threadProfile.href = "profile.html#" + c.otherId;
+            threadProfile.setAttribute(
+                "aria-label", "View " + c.name + "'s profile");
+        }
         threadName.textContent = c.name;
         threadAbout.textContent = c.about;
 
@@ -3802,8 +3919,19 @@ if (chatApp) {
     /* ----- events ----- */
 
     list.addEventListener("click", function (event) {
+        if (event.target.closest("a")) { return; }  // profile link
         const row = event.target.closest(".conv");
         if (row) { openConversation(row.dataset.key, true); }
+    });
+
+    list.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" && event.key !== " ") { return; }
+        if (event.target.closest("a")) { return; }
+        const row = event.target.closest(".conv");
+        if (row) {
+            event.preventDefault();
+            openConversation(row.dataset.key, true);
+        }
     });
 
     chatBack.addEventListener("click", function () {

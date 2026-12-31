@@ -269,14 +269,19 @@ shares · 100% on-time returns"). Payloads carry
 `trust_points`/`trust_level`/`completed_count`/`on_time_rate` on
 profiles. The feed sort is a Flipkart/Amazon-style **Sort** chip blended
 into the All/Lend/Rent/Giveaway filter-chip row (same size and
-shape, icon + "Sort", a dot marks a non-default sort; the tabs
-stay filters, never sort options); it opens a bottom sheet
-on phones / dropdown on desktop with radio options — **Newest**,
+shape, icon + "Sort", a dot marks a non-default sort or item
+type); it opens a bottom sheet on phones / dropdown on desktop
+with two radio sections — **Item type** (All/Lend/Rent/Giveaway,
+synced two-way with the filter chips) and **Sort by** — **Newest**,
 **Nearest**, **Most trusted** (`GET /posts?sort=trusted`, owner
 score descending, newest breaking ties), **Price: Low to High**
 and **Price: High to Low** (`sort=price_asc|price_desc`; lend and
-giveaway posts have no price and count as free). The button shows
-the active sort and the choice persists across visits. Scores are computed
+giveaway posts have no price and count as free). The sort choice
+persists across visits. In Messages, tapping a person's avatar or
+name (list or chat header) opens their profile — payloads carry
+`other_id` for this — while the rest of the row opens the chat.
+Communities switch with a segmented My communities / Discover
+control (sliding thumb, count badges). Scores are computed
 in a constant number of grouped queries per page (no N+1); at real
 scale this becomes a materialised score updated on transaction
 completion, with the same formula.

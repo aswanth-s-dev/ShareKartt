@@ -229,6 +229,7 @@ class BorrowRequestOut(BaseModel):
     terms: Optional[str]
     status: str
     message: Optional[str]
+    other_id: int   # so Messages can link to their profile
     other_name: str
     other_avatar: Optional[str] = None
     i_am_owner: bool
@@ -277,6 +278,7 @@ class OfferThreadOut(BaseModel):
     id: int
     post_id: int
     post_title: str
+    other_id: int   # so Messages can link to their profile
     other_name: str
     other_avatar: Optional[str] = None
     i_am_asker: bool
