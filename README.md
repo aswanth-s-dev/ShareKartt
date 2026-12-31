@@ -267,9 +267,10 @@ header with the record behind it ("35 trust points · 4 completed
 shares · 100% on-time returns"). Payloads carry
 `author_trust_points`/`author_trust_level` on posts and
 `trust_points`/`trust_level`/`completed_count`/`on_time_rate` on
-profiles. The feed sort is a Flipkart/Amazon-style **Sort** button sitting
-in the same row as the All/Lend/Rent/Giveaway filter tabs (the
-tabs stay filters, never sort options); it opens a bottom sheet
+profiles. The feed sort is a Flipkart/Amazon-style **Sort** chip blended
+into the All/Lend/Rent/Giveaway filter-chip row (same size and
+shape, icon + "Sort", a dot marks a non-default sort; the tabs
+stay filters, never sort options); it opens a bottom sheet
 on phones / dropdown on desktop with radio options — **Newest**,
 **Nearest**, **Most trusted** (`GET /posts?sort=trusted`, owner
 score descending, newest breaking ties), **Price: Low to High**

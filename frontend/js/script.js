@@ -2011,12 +2011,12 @@ if (feed) {
 
     /* ----- the "new post" form and the message line (built here, no HTML edits needed) ----- */
 
-    // Sort, Flipkart/Amazon style: a Sort button sitting in the
-    // same row as the All/Lend/Rent/Giveaway filter tabs (the
-    // tabs stay filters, never sort options). Tapping Sort opens
-    // a bottom sheet on phones, a dropdown on desktop, listing
-    // the sort orders as radio options. The button always shows
-    // the active sort, and stays pinned while chips scroll.
+    // Sort, Flipkart/Amazon style: Sort is just another chip in
+    // the All/Lend/Rent/Giveaway row -- same size and family,
+    // icon + "Sort" only, with a dot when a non-default sort is
+    // active (the tabs stay filters, never sort options).
+    // Tapping it opens a bottom sheet on phones, a dropdown on
+    // desktop, listing the sort orders as radio options.
     const SORT_OPTIONS = [
         { key: "newest", label: "Newest", short: "Newest",
           icon: "clock", desc: "Recently shared first" },
@@ -2038,16 +2038,23 @@ if (feed) {
     filterSortRow.className = "filter-sort-row";
     filtersNav.parentNode.insertBefore(filterSortRow, filtersNav);
     filterSortRow.appendChild(filtersNav);
+    // Sort chip sits in the chip row itself, right after "All",
+    // so it is always visible without scrolling and reads as
+    // part of the same family as Lend/Rent/Giveaways.
+    const sortChip = document.createElement("button");
+    sortChip.type = "button";
+    sortChip.className = "filter sort-chip";
+    sortChip.id = "sortButton";
+    sortChip.setAttribute("aria-haspopup", "dialog");
+    sortChip.setAttribute("aria-expanded", "false");
+    sortChip.setAttribute("aria-label", "Sort items");
+    sortChip.innerHTML =
+        '<i data-lucide="arrow-up-down"></i>' +
+        '<span>Sort</span>' +
+        '<span class="sort-dot" id="sortDot" hidden></span>';
+    filtersNav.insertBefore(sortChip, filtersNav.children[1] || null);
     filterSortRow.insertAdjacentHTML(
         "beforeend",
-        '<button type="button" class="sort-button" id="sortButton" ' +
-            'aria-haspopup="dialog" aria-expanded="false" ' +
-            'aria-label="Sort items">' +
-            '<i data-lucide="arrow-up-down"></i>' +
-            '<span class="sort-button-label">Sort</span>' +
-            '<span class="sort-current" id="sortCurrent">Newest</span>' +
-            '<i data-lucide="chevron-down" class="sort-chevron"></i>' +
-        '</button>' +
         '<div class="sort-backdrop" id="sortBackdrop" hidden></div>' +
         '<div class="sort-sheet" id="sortSheet" role="dialog" ' +
             'aria-modal="true" aria-label="Sort items" hidden>' +
@@ -2349,8 +2356,7 @@ if (feed) {
     // alone; only the sort choice is remembered.
     const sortButton = document.getElementById("sortButton");
     // Re-queried in paintSort: setBusy rewrites the button's
-    // innerHTML while locating, detaching the old span.
-    let sortCurrent = document.getElementById("sortCurrent");
+    // innerHTML while locating, detaching the old dot span.
     const sortSheet = document.getElementById("sortSheet");
     const sortBackdrop = document.getElementById("sortBackdrop");
     const sortOptionButtons = sortSheet.querySelectorAll(
@@ -2360,8 +2366,9 @@ if (feed) {
         const active = SORT_OPTIONS.find(function (option) {
             return option.key === feedSort;
         }) || SORT_OPTIONS[0];
-        sortCurrent = document.getElementById("sortCurrent");
-        if (sortCurrent) { sortCurrent.textContent = active.short; }
+        const sortDot = document.getElementById("sortDot");
+        if (sortDot) { sortDot.hidden = feedSort === "newest"; }
+        sortButton.classList.toggle("sort-active", feedSort !== "newest");
         sortButton.setAttribute(
             "aria-label", "Sort items, currently " + active.label);
         sortOptionButtons.forEach(function (button) {
